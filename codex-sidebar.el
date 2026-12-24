@@ -1,7 +1,7 @@
 ;;; codex-sidebar.el --- Project and chat navigation for Codex CLI -*- lexical-binding: t; -*-
 
 ;; Author: Florian Margaine
-;; Version: 0.2.0
+;; Version: 0.3.0
 ;; Package-Requires: ((emacs "29.1") (projectile "2.8.0"))
 ;; Keywords: tools, terminals
 
@@ -16,7 +16,9 @@
 (require 'json)
 (require 'subr-x)
 (require 'seq)
+(require 'tab-line)
 (require 'projectile)
+(declare-function evil-normalize-keymaps "evil-core" (&optional state))
 (declare-function evil-set-initial-state "evil-core" (mode state))
 (declare-function evil-define-key* "evil-core" (state keymap key def &rest bindings))
 (declare-function vterm-mode "vterm")
@@ -28,6 +30,10 @@
 (defvar vterm-eval-cmds)
 (defvar vterm-enable-manipulate-selection-data-by-osc52)
 (declare-function ghostel-exec "ghostel" (buffer program &optional args identity))
+(declare-function ghostel-send-string "ghostel" (string &optional raw))
+(declare-function ghostel-paste-string "ghostel" (string))
+(declare-function ghostel-alt-screen-p "ghostel" ())
+(declare-function vterm-send-string "vterm" (string &optional paste-p))
 (defvar ghostel-kill-buffer-on-exit)
 (defvar ghostel-buffer-name-function)
 (defvar ghostel-eval-cmds)
@@ -698,6 +704,228 @@ Outside a Projectile project, use the current directory as a temporary project."
         (push root codex-sidebar--expanded))
       (codex-sidebar--save-state) (codex-sidebar--render))))
 
+;;; Chat tabs
+
+(defvar codex-sidebar--tab-counter 0)
+(defvar-local codex-sidebar--tab-order nil)
+(defvar-local codex-sidebar--old-tab-line nil)
+
+(defun codex-sidebar--chat-buffers ()
+  "List live chats in opening order, even after draft IDs change."
+  (let (buffers)
+    (maphash (lambda (id buffer)
+               (when (and (codex-sidebar--live-buffer id)
+                          (buffer-local-value 'codex-sidebar--tab-order buffer))
+                 (push buffer buffers)))
+             codex-sidebar--terminals)
+    (sort buffers (lambda (a b)
+                    (< (buffer-local-value 'codex-sidebar--tab-order a)
+                       (buffer-local-value 'codex-sidebar--tab-order b))))))
+
+(defun codex-sidebar--tabs ()
+  "Return clickable tabs for live Codex sessions in this window."
+  (cl-loop for buffer in (codex-sidebar--chat-buffers)
+           for n from 1
+           for id = (buffer-local-value 'codex-sidebar-thread-id buffer)
+           for thread = (cl-find id codex-sidebar--threads :test #'equal
+                                 :key (lambda (item) (gethash "id" item)))
+           for title = (codex-sidebar--title thread)
+           for selected = (eq buffer (current-buffer))
+           for root = (buffer-local-value 'codex-sidebar-project-root buffer)
+           collect `((buffer . ,buffer)
+                     (selected . ,selected)
+                     (hint . ,(concat title "\n" (or root "")))
+                     (name . ,(format " %s%d  %s " (if selected "▸ " "  ") n
+                                      (truncate-string-to-width title 25 nil nil "…"))))))
+
+(defun codex-sidebar--format-tab (tab tabs)
+  "Show the full chat title and project on hover over TAB in TABS."
+  (propertize (tab-line-tab-name-format-default tab tabs)
+              'help-echo (alist-get 'hint tab)))
+
+(defun codex-sidebar--format-tabs ()
+  "Use Emacs tab rendering without adding global workspace tabs."
+  (let ((tab-line-new-button-show nil)
+        (tab-line-close-button-show nil)
+        (tab-line-tab-name-format-function #'codex-sidebar--format-tab)
+        (tab-line-tab-face-functions nil))
+    (tab-line-format)))
+
+(defun codex-sidebar-next-tab (&optional count)
+  "Select the chat COUNT tabs ahead in this window, wrapping at the end."
+  (interactive "p")
+  (let* ((tabs (codex-sidebar--chat-buffers))
+         (pos (cl-position (current-buffer) tabs)))
+    (when pos
+      (codex-sidebar-select-tab (1+ (mod (+ pos (or count 1)) (length tabs)))))))
+
+(defun codex-sidebar-previous-tab (&optional count)
+  "Select the chat COUNT tabs back in this window."
+  (interactive "p")
+  (codex-sidebar-next-tab (- (or count 1))))
+
+(defun codex-sidebar-select-tab (number)
+  "Select the open chat numbered NUMBER in the current window."
+  (interactive (list (if (and (integerp last-command-event)
+                              (<= ?1 last-command-event ?9))
+                         (- last-command-event ?0)
+                       (read-number "Chat tab: "))))
+  (let ((buffer (and (integerp number) (> number 0)
+                     (nth (1- number) (codex-sidebar--chat-buffers))))
+        (switch-to-buffer-obey-display-actions nil))
+    (unless buffer (user-error "No chat tab %s" number))
+    (switch-to-buffer buffer)))
+
+;;; Terminal input
+
+(defun codex-sidebar--terminal-input (text &optional paste)
+  "Send TEXT to this Codex terminal, using bracketed paste for PASTE."
+  (unless (and codex-sidebar-thread-id
+               (eq (current-buffer) (codex-sidebar--live-buffer codex-sidebar-thread-id)))
+    (user-error "Select a running Codex chat"))
+  (cond
+   ((derived-mode-p 'ghostel-mode)
+    (if paste (ghostel-paste-string text) (ghostel-send-string text t)))
+   ((derived-mode-p 'vterm-mode)
+    (if paste (vterm-send-string text t)
+      (process-send-string (get-buffer-process (current-buffer)) text)))
+   (t (user-error "Unsupported Codex terminal"))))
+
+(defun codex-sidebar--scroll (lines)
+  "Move toward newer messages by LINES, or older ones if negative."
+  (if (or (member "--no-alt-screen" codex-sidebar-cli-arguments)
+          (and (derived-mode-p 'ghostel-mode) (not (ghostel-alt-screen-p))))
+      (scroll-up lines)
+    ;; The full-screen TUI owns history.  Send SGR wheel events near the
+    ;; top of the transcript, away from the editable composer.
+    (let ((event (if (< lines 0) "\e[<64;2;2M" "\e[<65;2;2M")))
+      (codex-sidebar--terminal-input
+       (apply #'concat (make-list (min 1000 (abs lines)) event))))))
+
+(defun codex-sidebar-scroll-line-up (count)
+  "Scroll toward older messages by COUNT lines."
+  (interactive "p")
+  (codex-sidebar--scroll (- count)))
+
+(defun codex-sidebar-scroll-line-down (count)
+  "Scroll toward newer messages by COUNT lines."
+  (interactive "p")
+  (codex-sidebar--scroll count))
+
+(defun codex-sidebar-scroll-up (&optional count)
+  "Scroll half a window toward older messages, or COUNT lines."
+  (interactive "P")
+  (codex-sidebar--scroll (- (if count (prefix-numeric-value count)
+                             (max 1 (/ (window-body-height) 2))))))
+
+(defun codex-sidebar-scroll-down (&optional count)
+  "Scroll half a window toward newer messages, or COUNT lines."
+  (interactive "P")
+  (codex-sidebar--scroll (if count (prefix-numeric-value count)
+                           (max 1 (/ (window-body-height) 2)))))
+
+(defun codex-sidebar--file-input (file)
+  "Return a safe quoted path for Codex's interactive paste handler."
+  (when (or (string-match-p "[[:cntrl:]]" (expand-file-name file)) (file-remote-p file)
+            (not (file-regular-p file)) (not (file-readable-p file)))
+    (user-error "Choose a readable local file without control characters"))
+  (let* ((path (expand-file-name file))
+         (quoted (concat "\"" (replace-regexp-in-string "[\"\\\\]" "\\\\\\&" path) "\"")))
+    ;; An image needs a paste event of its own with no surrounding text.
+    (if (member (downcase (or (file-name-extension path) "")) '("png" "jpg" "jpeg" "webp" "gif"))
+        quoted
+      (concat " " quoted " "))))
+
+(defun codex-sidebar-attach-file (file)
+  "Attach an image or insert a local FILE reference without submitting."
+  (interactive "fCodex file or image: ")
+  (codex-sidebar--terminal-input (codex-sidebar--file-input file) t))
+
+(defconst codex-sidebar--mac-pasteboard-script
+  "ObjC.import('AppKit');
+const board = $.NSPasteboard.generalPasteboard;
+const files = [];
+const items = board.pasteboardItems;
+for (let i = 0; i < items.count; i++) {
+  const url = ObjC.unwrap(items.objectAtIndex(i).stringForType('public.file-url'));
+  if (url && url.startsWith('file:///')) {
+    files.push(ObjC.unwrap($.NSURL.URLWithString(url).path));
+  }
+}
+const image = board.availableTypeFromArray(['public.png', 'public.tiff', 'public.jpeg']);
+JSON.stringify(files.length ? files : (ObjC.unwrap(image) ? 'image' : null));"
+  "Read Finder file URLs or identify an image without reading its bytes.")
+
+(defun codex-sidebar--clipboard ()
+  "Return local macOS file names, the symbol `image', or nil."
+  (if (eq system-type 'darwin)
+      (with-temp-buffer
+        (let ((coding-system-for-read 'utf-8-unix))
+          (unless (zerop (call-process "/usr/bin/osascript" nil '(t nil) nil
+                                       "-l" "JavaScript" "-e"
+                                       codex-sidebar--mac-pasteboard-script))
+            (user-error "Could not read the pasteboard.  Use C-c C-f to select a file"))
+          (goto-char (point-min))
+          (let ((data (json-parse-buffer :array-type 'list :null-object nil)))
+            (if (equal data "image") 'image data))))
+    (when (seq-some (lambda (type) (string-prefix-p "image/" (format "%s" type)))
+                    (gui-get-selection 'CLIPBOARD 'TARGETS))
+      'image)))
+
+(defcustom codex-sidebar-clipboard-function #'codex-sidebar--clipboard
+  "Function to identify an image or files on the system clipboard.
+Return the symbol `image' for a bitmap, a list of local file names, or nil."
+  :type 'function)
+
+(defun codex-sidebar-attach-clipboard ()
+  "Paste copied files or ask Codex to attach a clipboard image.
+Leave the prompt in the composer for review."
+  (interactive)
+  (pcase (funcall codex-sidebar-clipboard-function)
+    ('image (codex-sidebar--terminal-input "\C-v"))
+    ((and (pred consp) files)
+     ;; Validate the entire selection before pasting the first item.
+     (dolist (input (mapcar #'codex-sidebar--file-input files))
+       (codex-sidebar--terminal-input input t)))
+    (_ (user-error "Copy an image or Finder files, or choose a file with C-c C-f"))))
+
+(defvar codex-sidebar-terminal-mode-map
+  (let ((map (make-sparse-keymap)))
+    (dotimes (n 9)
+      (define-key map (kbd (format "C-c %d" (1+ n))) #'codex-sidebar-select-tab))
+    (define-key map (kbd "C-c C-v") #'codex-sidebar-attach-clipboard)
+    (define-key map (kbd "C-c C-f") #'codex-sidebar-attach-file)
+    (define-key map (kbd "C-c ]") #'codex-sidebar-next-tab)
+    (define-key map (kbd "C-c [") #'codex-sidebar-previous-tab)
+    map))
+
+(define-minor-mode codex-sidebar-terminal-mode
+  "Show open chat tabs and provide Codex-specific terminal keys."
+  :lighter nil
+  (cond
+   ((and codex-sidebar-terminal-mode (not codex-sidebar--tab-order))
+    (setq codex-sidebar--tab-order (cl-incf codex-sidebar--tab-counter)
+          codex-sidebar--old-tab-line (cons tab-line-format tab-line-tabs-function))
+    (setq-local tab-line-tabs-function #'codex-sidebar--tabs
+                tab-line-format '(:eval (codex-sidebar--format-tabs))))
+   ((and (not codex-sidebar-terminal-mode) codex-sidebar--tab-order)
+    (setq-local tab-line-format (car codex-sidebar--old-tab-line)
+                tab-line-tabs-function (cdr codex-sidebar--old-tab-line))
+    (setq codex-sidebar--tab-order nil codex-sidebar--old-tab-line nil)))
+  (when (bound-and-true-p evil-local-mode)
+    (evil-normalize-keymaps))
+  (force-mode-line-update t))
+
+(with-eval-after-load 'evil
+  (evil-define-key* '(normal insert) codex-sidebar-terminal-mode-map
+    (kbd "C-y") #'codex-sidebar-scroll-line-up
+    (kbd "C-e") #'codex-sidebar-scroll-line-down
+    (kbd "C-u") #'codex-sidebar-scroll-up
+    (kbd "C-d") #'codex-sidebar-scroll-down)
+  (evil-define-key* 'normal codex-sidebar-terminal-mode-map
+    "gt" #'codex-sidebar-next-tab
+    "gT" #'codex-sidebar-previous-tab))
+
 (defun codex-sidebar--terminal-exit (buffer _event)
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
@@ -785,6 +1013,7 @@ counts as a repository, and Projectile's ignored projects are respected."
           (add-hook 'kill-buffer-hook #'codex-sidebar--forget-terminal nil t)
           (puthash codex-sidebar-thread-id buffer codex-sidebar--terminals)
           (setq started t)
+          (codex-sidebar-terminal-mode 1)
           (run-hooks 'codex-sidebar-terminal-hook))
       (unless started
         (when (buffer-live-p buffer) (kill-buffer buffer))

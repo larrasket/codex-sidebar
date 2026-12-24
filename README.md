@@ -98,6 +98,35 @@ toggles routing in the current terminal.
 No Doom or Evil package is required to use Ghostel. In plain Emacs, set
 `(setq codex-sidebar-terminal-backend 'ghostel)` before opening a chat.
 
+## Working in a chat
+
+Click a tab above the terminal to switch between running chats. The active
+tab has a ▸ marker. Hover over a short title for the full title and directory.
+Tabs stay in opening order across projects. Closing the terminal removes its
+tab and leaves saved history available in the sidebar.
+
+| Keys in a chat | Action |
+|---|---|
+| `C-c 1` through `C-c 9` | Jump to a numbered chat |
+| `C-c ]` / `C-c [` | Next / previous chat, wrapping at the ends |
+| `gt` / `gT` in Evil normal state | Next / previous chat |
+| `C-y` / `C-e` in Evil normal or insert state | Scroll one line toward older / newer messages |
+| `C-u` / `C-d` in Evil normal or insert state | Scroll half a window toward older / newer messages |
+| `C-c C-v` | Paste an image or files copied in Finder |
+| `C-c C-f` | Pick a local image or file by name |
+
+The scroll keys send wheel events to the full-screen Codex CLI, which owns
+the transcript. They take precedence over the prompt's editing shortcuts
+in both Evil states. With `--no-alt-screen` they scroll Emacs history.
+These bindings apply in buffers with `codex-sidebar-terminal-mode` enabled.
+
+Use the attachment shortcuts at the Codex prompt. On macOS, `C-c C-v` uses
+the system pasteboard to identify Finder file URLs or a clipboard image.
+For a screenshot, it forwards the CLI's image-paste shortcut. For image
+files, look for an image marker in the draft. Other files appear as quoted
+local paths that Codex can read subject to its permissions. Check the draft
+before pressing Enter. Ordinary text uses your usual paste command.
+
 ## Sidebar keys
 
 With Evil loaded, the sidebar uses motion state. These bindings are local to

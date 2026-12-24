@@ -673,4 +673,173 @@
       (should-not (cl-find-if (lambda (b) (string-prefix-p "*codex " (buffer-name b)))
                               (cl-set-difference (buffer-list) before))))))
 
+(ert-deftest codex-sidebar-chat-tabs-stay-in-opening-order-and-follow-titles ()
+  (codex-sidebar-test--isolated
+    (let* ((editor (current-buffer))
+           (old-tabs tab-line-format)
+           (one (codex-sidebar-test--thread "one" directory "First chat"))
+           (two (codex-sidebar-test--thread "two" directory "Second chat"))
+           (codex-sidebar--threads (list two one))
+           (a (generate-new-buffer " *first*"))
+           (b (generate-new-buffer " *second*"))
+           (p1 (make-pipe-process :name "first" :buffer a :noquery t))
+           (p2 (make-pipe-process :name "second" :buffer b :noquery t)))
+      (unwind-protect
+          (save-window-excursion
+            (dolist (pair (list (cons "one" a) (cons "two" b)))
+              (switch-to-buffer (cdr pair))
+              (setq-local codex-sidebar-thread-id (car pair)
+                          codex-sidebar-project-root directory)
+              (puthash (car pair) (cdr pair) codex-sidebar--terminals)
+              (codex-sidebar-terminal-mode 1))
+            (should tab-line-format)
+            (let ((tabs (funcall tab-line-tabs-function)))
+              (should (equal (mapcar (lambda (x) (alist-get 'buffer x)) tabs) (list a b)))
+              (should (string-match-p "First chat" (alist-get 'name (car tabs))))
+              (should (alist-get 'selected (cadr tabs)))
+              (should-not (alist-get 'selected (car tabs))))
+            (call-interactively (key-binding (kbd "C-c ]")))
+            (should (eq a (current-buffer)))
+            (puthash "name" "Renamed" two)
+            (should (string-match-p "Renamed" (alist-get 'name (cadr (funcall tab-line-tabs-function)))))
+            (call-interactively (key-binding (kbd "C-c [")))
+            (should (eq b (current-buffer)))
+            (execute-kbd-macro (kbd "C-c 1"))
+            (should (eq a (current-buffer)))
+            (execute-kbd-macro (kbd "C-c 2"))
+            (should (eq b (current-buffer)))
+            (let* ((strings (codex-sidebar--format-tabs))
+                   (first (cl-find-if (lambda (s)
+                                        (and (stringp s) (string-match-p "First chat" s)))
+                                      strings))
+                   (pos (string-match "First chat" first)))
+              (should (string-match-p (regexp-quote directory)
+                                      (get-text-property pos 'help-echo first)))
+              (should (eq (alist-get 'buffer (get-text-property pos 'tab first)) a))
+              (let ((click (lookup-key (get-text-property pos 'keymap first)
+                                       [tab-line down-mouse-1])))
+                (funcall click
+                         (list 'down-mouse-1
+                               (list (selected-window) 'tab-line '(0 . 0) 0
+                                     (cons first pos))))
+                (should (eq (window-buffer) a))
+                (switch-to-buffer b)))
+            (delete-process p1)
+            (should (equal (mapcar (lambda (x) (alist-get 'buffer x))
+                                   (funcall tab-line-tabs-function)) (list b)))
+            (should (eq old-tabs (buffer-local-value 'tab-line-format editor))))
+        (dolist (proc (list p1 p2)) (when (process-live-p proc) (delete-process proc)))
+        (kill-buffer a) (kill-buffer b)))))
+
+(defun codex-sidebar-test--await-input (file expected)
+  "Wait until the entire raw terminal input FILE matches EXPECTED."
+  (let ((end (+ (float-time) 2)) actual)
+    (while (and (not (equal actual expected)) (< (float-time) end))
+      (accept-process-output nil 0.04)
+      (when (file-exists-p file)
+        (setq actual (with-temp-buffer
+                       (insert-file-contents-literally file)
+                       (buffer-string)))))
+    (should (equal actual expected))))
+
+(ert-deftest codex-sidebar-chat-keys-scroll-the-pty-and-keep-attachments-in-the-draft ()
+  (skip-unless (and (locate-library "ghostel") (locate-library "ghostel-module")
+                    (require 'evil nil t)))
+  (require 'ghostel)
+  (codex-sidebar-test--isolated
+    (let* ((codex-sidebar-executable (expand-file-name "test-cli" directory))
+           (codex-sidebar-terminal-backend 'ghostel)
+           (codex-sidebar-project-open-hook nil)
+           (data (expand-file-name "input" directory))
+           (png (expand-file-name "a b.png" directory))
+           (txt (expand-file-name "test file.txt" directory))
+           (expected "") buffer)
+      (with-temp-file png)
+      (with-temp-file txt)
+      (with-temp-file codex-sidebar-executable
+        (insert "#!/bin/sh\nstty raw -echo\n"
+                "printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[?2004h'\n"
+                "exec cat > input\n"))
+      (set-file-modes codex-sidebar-executable #o700)
+      (save-window-excursion
+        (unwind-protect
+            (progn
+              (codex-sidebar--open-thread (codex-sidebar-test--thread "chat-id" directory))
+              (setq buffer (current-buffer))
+              (codex-sidebar-test--await-input data "")
+              (should (ghostel-alt-screen-p))
+              (should (bound-and-true-p codex-sidebar-terminal-mode))
+              (evil-local-mode 1)
+              (evil-normal-state)
+              (should (eq (key-binding (kbd "g t")) #'codex-sidebar-next-tab))
+              (should (eq (key-binding (kbd "g T")) #'codex-sidebar-previous-tab))
+              (dolist (state '(normal insert))
+                (evil-change-state state)
+                (dolist (binding '(("C-y" 64 1) ("C-e" 65 1) ("C-u" 64 3) ("C-d" 65 3)))
+                  (let ((current-prefix-arg (nth 2 binding)))
+                    (call-interactively (key-binding (kbd (car binding)))))
+                  (setq expected
+                        (concat expected (apply #'concat (make-list (nth 2 binding)
+                                                  (format "\e[<%d;2;2M" (nth 1 binding)))))))
+                (codex-sidebar-test--await-input data expected))
+              (let ((codex-sidebar-clipboard-function (lambda () (list png txt))))
+                (call-interactively (key-binding (kbd "C-c C-v"))))
+              (setq expected (concat expected "\e[200~\"" png "\"\e[201~"
+                                     "\e[200~ \"" txt "\" \e[201~"))
+              (codex-sidebar-test--await-input data expected)
+              (let ((codex-sidebar-clipboard-function (lambda () 'image)))
+                (call-interactively (key-binding (kbd "C-c C-v"))))
+              (codex-sidebar-test--await-input data (concat expected "\C-v"))
+              (should-error (codex-sidebar-attach-file "/ssh:host:/tmp/no") :type 'user-error)
+              (should-error (codex-sidebar-attach-file (concat txt "\n")) :type 'user-error)
+              (should-error (codex-sidebar-attach-file directory) :type 'user-error))
+          (when (buffer-live-p buffer)
+            (when-let* ((process (get-buffer-process buffer)))
+              (set-process-query-on-exit-flag process nil))
+            (kill-buffer buffer)))))))
+
+(ert-deftest codex-sidebar-clipboard-rejects-partial-file-lists-and-text ()
+  (codex-sidebar-test--isolated
+    (let* ((file (expand-file-name "a.jpg" directory))
+           (missing (expand-file-name "missing.txt" directory))
+           (sent nil))
+      (with-temp-file file)
+      (cl-letf (((symbol-function 'codex-sidebar--terminal-input)
+                 (lambda (text &optional paste) (push (cons text paste) sent))))
+        (let ((codex-sidebar-clipboard-function (lambda () (list file missing))))
+          (should-error (codex-sidebar-attach-clipboard) :type 'user-error))
+        (let ((codex-sidebar-clipboard-function (lambda () nil)))
+          (should-error (codex-sidebar-attach-clipboard) :type 'user-error))
+        (should-not sent)))))
+
+(ert-deftest codex-sidebar-mac-clipboard-reads-multiple-finder-files ()
+  (skip-unless (and (eq system-type 'darwin) (file-executable-p "/usr/bin/osascript")))
+  ;; Exercise the real pasteboard API without accessing the user's clipboard.
+  (let* ((private
+          "const board = $.NSPasteboard.pasteboardWithUniqueName;
+const objects = $.NSMutableArray.array;
+objects.addObject($.NSURL.fileURLWithPath('/tmp/A B.jpg'));
+objects.addObject($.NSURL.fileURLWithPath('/tmp/ß.txt'));
+board.writeObjects(objects);")
+         (script (string-replace "const board = $.NSPasteboard.generalPasteboard;"
+                                 private codex-sidebar--mac-pasteboard-script))
+         (codex-sidebar--mac-pasteboard-script
+          (concat (string-replace "JSON.stringify(" "const result = JSON.stringify(" script)
+                  "\nboard.releaseGlobally; result;")))
+    (should-not (string-match-p "generalPasteboard" codex-sidebar--mac-pasteboard-script))
+    (should (equal (codex-sidebar--clipboard) '("/tmp/A B.jpg" "/tmp/ß.txt")))))
+
+(ert-deftest codex-sidebar-keys-work-without-leaving-the-current-evil-state ()
+  (skip-unless (require 'evil nil t))
+  (with-temp-buffer
+    (evil-local-mode 1)
+    (dolist (state '(insert normal))
+      (evil-change-state state)
+      (let ((before (key-binding (kbd "C-d"))))
+        (codex-sidebar-terminal-mode 1)
+        (should (eq (key-binding (kbd "C-d")) #'codex-sidebar-scroll-down))
+        (should (eq evil-state state))
+        (codex-sidebar-terminal-mode -1)
+        (should (eq (key-binding (kbd "C-d")) before))))))
+
 ;;; codex-sidebar-test.el ends here
