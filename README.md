@@ -18,7 +18,7 @@ transcripts, SQLite scraping, or API key is needed beyond normal Codex CLI login
   loads the selected backend only when it needs to start a terminal.
 - Codex CLI on Emacs's `exec-path`, signed in using your normal setup.
 - The app-server methods `thread/list`, `thread/loaded/list`, `thread/name/set`, and
-  `thread/archive`. Tested with Codex CLI 0.179.0.
+  `thread/archive`. Tested with Codex CLI 0.180.0.
 
 ## Install
 
@@ -125,6 +125,10 @@ terminal buffer. Closing a terminal preserves history.
 Empty tabs stay visible while their terminal is running and disappear when it
 closes. Codex indexes/persists a new
 conversation after its first user message. No prompt is sent by New Chat itself.
+
+If Codex is waiting for a folder trust decision, the project can show a
+pending new chat. Reopen that row to review the CLI prompt before starting
+another chat in the same directory.
 
 History refreshes on opening/focusing the sidebar, terminal exit, applicable
 metadata events, or `g`; there is no repeating polling timer. Titles/status from
