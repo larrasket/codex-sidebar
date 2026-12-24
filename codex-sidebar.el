@@ -1,13 +1,13 @@
-;;; codex-sidebar.el --- Project and chat navigation for Codex vterms -*- lexical-binding: t; -*-
+;;; codex-sidebar.el --- Project and chat navigation for Codex CLI -*- lexical-binding: t; -*-
 
 ;; Author: Florian Margaine
-;; Version: 0.1.0
-;; Package-Requires: ((emacs "29.1") (projectile "2.8.0") (vterm "0.0.2"))
+;; Version: 0.2.0
+;; Package-Requires: ((emacs "29.1") (projectile "2.8.0"))
 ;; Keywords: tools, terminals
 
 ;;; Commentary:
 ;; A project/chat sidebar backed by Codex app-server metadata.  Conversations
-;; run in ordinary Codex CLI vterms.  No transcripts or credentials are copied.
+;; run in Ghostel or vterm buffers.  No transcripts or credentials are copied.
 ;; Entry point: `codex-sidebar-open'.
 
 ;;; Code:
@@ -17,22 +17,39 @@
 (require 'subr-x)
 (require 'seq)
 (require 'projectile)
+(declare-function evil-set-initial-state "evil-core" (mode state))
+(declare-function evil-define-key* "evil-core" (state keymap key def &rest bindings))
 (declare-function vterm-mode "vterm")
 (declare-function vterm--sentinel "vterm")
 (defvar vterm-shell)
 (defvar vterm-exit-functions)
 (defvar vterm-kill-buffer-on-exit)
 (defvar vterm-buffer-name-string)
+(defvar vterm-eval-cmds)
+(defvar vterm-enable-manipulate-selection-data-by-osc52)
+(declare-function ghostel-exec "ghostel" (buffer program &optional args identity))
+(defvar ghostel-kill-buffer-on-exit)
+(defvar ghostel-buffer-name-function)
+(defvar ghostel-eval-cmds)
+(defvar ghostel-enable-osc52)
 
 (defgroup codex-sidebar nil "Codex projects and saved chats." :group 'tools)
 (defcustom codex-sidebar-executable "codex" "Codex CLI executable." :type 'string)
 (defcustom codex-sidebar-server-arguments '("app-server" "proxy")
   "Arguments for the metadata process.  These never start an inference turn."
   :type '(repeat string))
+(defcustom codex-sidebar-terminal-backend 'vterm
+  "Terminal to use for newly opened chats.  Live chats keep their backend.
+Install the selected package and its native module separately."
+  :type '(choice (const :tag "vterm" vterm)
+                 (const :tag "Ghostel (libghostty-vt)" ghostel)))
+(defcustom codex-sidebar-terminal-hook nil
+  "Hook run once in each new terminal after its thread and root are set."
+  :type 'hook)
 (defcustom codex-sidebar-cli-arguments nil
   "Additional CLI arguments for interactive chats." :type '(repeat string))
 (defcustom codex-sidebar-remote-endpoint "unix://"
-  "Shared app-server endpoint used by vterm.  Nil uses the CLI's local resume path."
+  "Shared endpoint for terminal chats.  Nil uses the CLI's local resume path."
   :type '(choice (const nil) string))
 (defcustom codex-sidebar-width 42 "Sidebar width in columns." :type 'integer)
 (defcustom codex-sidebar-history-limit 500 "Maximum recent chats to fetch." :type 'integer)
@@ -177,7 +194,7 @@ By default, register its Git repository in Projectile's known projects."
     (condition-case err
         (let ((data (concat (or (process-get process 'wire-input) "") chunk)))
           (unless (process-get process 'upgraded)
-            (when-let ((end (string-match "\r\n\r\n" data)))
+            (when-let* ((end (string-match "\r\n\r\n" data)))
               (let* ((headers (substring data 0 end))
                      (accept (base64-encode-string
                               (secure-hash 'sha1 (concat (process-get process 'ws-key)
@@ -188,7 +205,7 @@ By default, register its Git repository in Projectile's known projects."
                   (error "Codex WebSocket upgrade failed: %s" (car (split-string headers "\r\n"))))
                 (setq data (substring data (+ end 4)))
                 (process-put process 'upgraded t)
-                (when-let ((timer (process-get process 'upgrade-timer))) (cancel-timer timer))
+                (when-let* ((timer (process-get process 'upgrade-timer))) (cancel-timer timer))
                 (codex-sidebar--initialize))))
           (when (process-get process 'upgraded)
             (let ((continue t))
@@ -235,9 +252,9 @@ By default, register its Git repository in Projectile's known projects."
          (timer (run-at-time
                  codex-sidebar-request-timeout nil
                  (lambda ()
-                   (when-let ((pending (gethash id codex-sidebar--pending)))
+                   (when-let* ((pending (gethash id codex-sidebar--pending)))
                      (remhash id codex-sidebar--pending)
-                     (funcall (nth 1 pending) (format "%s timed out; press g to retry" method)))))))
+                     (funcall (nth 1 pending) (format "%s timed out; refresh to retry" method)))))))
     (puthash id (list success failure timer) codex-sidebar--pending)
     (codex-sidebar--send `((id . ,id) (method . ,method) (params . ,params)))))
 
@@ -245,10 +262,10 @@ By default, register its Git repository in Projectile's known projects."
   (let ((id (codex-sidebar--get message-object "id")))
     (cond
      (id
-      (when-let ((pending (gethash id codex-sidebar--pending)))
+      (when-let* ((pending (gethash id codex-sidebar--pending)))
         (remhash id codex-sidebar--pending)
         (cancel-timer (nth 2 pending))
-        (if-let ((failure (codex-sidebar--get message-object "error")))
+        (if-let* ((failure (codex-sidebar--get message-object "error")))
             (funcall (nth 1 pending) (or (codex-sidebar--get failure "message") "RPC error"))
           (funcall (car pending) (codex-sidebar--get message-object "result")))))
      ((member (codex-sidebar--get message-object "method")
@@ -297,7 +314,7 @@ By default, register its Git repository in Projectile's known projects."
     (process-put process 'partial (substring data start))))
 
 (defun codex-sidebar--sentinel (process event)
-  (when-let ((timer (process-get process 'upgrade-timer))) (cancel-timer timer))
+  (when-let* ((timer (process-get process 'upgrade-timer))) (cancel-timer timer))
   (when (and (eq process codex-sidebar--process) (not (process-live-p process)))
     (setq codex-sidebar--ready nil codex-sidebar--process nil)
     (let ((pending codex-sidebar--pending) (queue codex-sidebar--queue))
@@ -306,7 +323,7 @@ By default, register its Git repository in Projectile's known projects."
                  (cancel-timer (nth 2 request))
                  (funcall (nth 1 request) (concat "Metadata server stopped: " (string-trim event))))
                pending)
-      (dolist (request queue) (funcall (nth 3 request) "Metadata server stopped; press g to reconnect")))))
+      (dolist (request queue) (funcall (nth 3 request) "Metadata server stopped; refresh to reconnect")))))
 
 (defun codex-sidebar--connect ()
   (unless (process-live-p codex-sidebar--process)
@@ -348,7 +365,7 @@ By default, register its Git repository in Projectile's known projects."
 (defun codex-sidebar--initialize ()
     (codex-sidebar--rpc-now
      "initialize" '((clientInfo . ((name . "codex_sidebar")
-                                   (title . "Emacs Codex Sidebar") (version . "0.1.0"))))
+                                   (title . "Emacs Codex Sidebar") (version . "0.2.0"))))
      (lambda (_result)
        (codex-sidebar--send '((method . "initialized")))
        (setq codex-sidebar--ready t)
@@ -365,17 +382,24 @@ By default, register its Git repository in Projectile's known projects."
     (if (and codex-sidebar--ready (process-live-p codex-sidebar--process))
         (apply #'codex-sidebar--rpc-now request)
       (setq codex-sidebar--queue (append codex-sidebar--queue (list request)))
-      (codex-sidebar--connect))))
+      (condition-case err
+          (codex-sidebar--connect)
+        ((error quit)
+         ;; A synchronous startup failure has no sentinel to drain the queue.
+         (setq codex-sidebar--queue (delq request codex-sidebar--queue))
+         (funcall (nth 3 request) (error-message-string err))
+         (signal (car err) (cdr err)))))))
 
-(defun codex-sidebar-refresh ()
-  "Refresh saved chats through app-server, retaining the current view on error."
+(defun codex-sidebar-refresh (&optional on-ready)
+  "Refresh saved chats, then call ON-READY on success.
+Keep the current view on error."
   (interactive)
   (setq codex-sidebar--refreshing t codex-sidebar--status "Loading history…"
         codex-sidebar--last-refresh (float-time))
   (let ((generation (cl-incf codex-sidebar--generation)))
-    (codex-sidebar--fetch-page generation nil nil)))
+    (codex-sidebar--fetch-page generation nil nil on-ready)))
 
-(defun codex-sidebar--fetch-page (generation cursor accumulated)
+(defun codex-sidebar--fetch-page (generation cursor accumulated &optional on-ready)
   (codex-sidebar--request
    "thread/list"
    `((limit . ,(min 100 (max 1 (- codex-sidebar-history-limit (length accumulated)))))
@@ -387,7 +411,7 @@ By default, register its Git repository in Projectile's known projects."
        (let ((threads (append accumulated (codex-sidebar--get result "data")))
              (next (codex-sidebar--get result "nextCursor")))
          (if (and next (< (length threads) codex-sidebar-history-limit))
-             (codex-sidebar--fetch-page generation next threads)
+             (codex-sidebar--fetch-page generation next threads on-ready)
            ;; Codex indexes a new chat only after its first user message.  Keep
            ;; empty tabs visible only while their terminal is still open.
            (setq codex-sidebar--drafts
@@ -402,7 +426,8 @@ By default, register its Git repository in Projectile's known projects."
                   codex-sidebar--drafts))
            (setq codex-sidebar--threads (append codex-sidebar--drafts threads) codex-sidebar--refreshing nil
                  codex-sidebar--status (format "%d chats%s" (length threads) (if next " (history limit reached)" "")))
-           (codex-sidebar--schedule-render)))))
+           (codex-sidebar--schedule-render)
+           (when on-ready (funcall on-ready))))))
    (lambda (error-text)
      (when (= generation codex-sidebar--generation) (codex-sidebar--error error-text)))))
 
@@ -430,7 +455,7 @@ By default, register its Git repository in Projectile's known projects."
     (codex-sidebar--schedule-refresh)))
 
 (defun codex-sidebar--thread-root (thread)
-  (when-let ((cwd (codex-sidebar--get thread "cwd")))
+  (when-let* ((cwd (codex-sidebar--get thread "cwd")))
     (condition-case nil (codex-sidebar--directory cwd) (error cwd))))
 
 (defun codex-sidebar--title (thread)
@@ -488,7 +513,7 @@ By default, register its Git repository in Projectile's known projects."
           (codex-sidebar--thread-row thread "    "))))))
 
 (defun codex-sidebar--render ()
-  (when-let ((buffer (get-buffer "*Codex*")))
+  (when-let* ((buffer (get-buffer "*Codex*")))
     (with-current-buffer buffer
       (let* ((inhibit-read-only t)
              (codex-sidebar--directory-cache (make-hash-table :test #'equal))
@@ -517,7 +542,13 @@ By default, register its Git repository in Projectile's known projects."
         (dolist (project projects)
           (unless (equal (plist-get project :root) codex-sidebar--selected)
             (codex-sidebar--project-rows project)))
-        (insert (propertize "\nn new  RET open  TAB fold\ng refresh  / search  p project\nr rename  a archive  q hide\n" 'face 'shadow))
+        (insert (propertize
+                 (concat "\nn new  RET open  TAB fold\n"
+                         (if (bound-and-true-p evil-local-mode)
+                             "j/k move  h/l fold/open  gg/G jump\ngr"
+                           "g")
+                         " refresh  / search  p project\nr rename  a archive  q hide\n")
+                 'face 'shadow))
         (goto-char (point-min))
         (while (not (eobp))
           ;; A chat can occur in both Recent chats and an expanded project.
@@ -545,26 +576,94 @@ By default, register its Git repository in Projectile's known projects."
     (set-window-dedicated-p (selected-window) t)
     (codex-sidebar--render)))
 
+(defun codex-sidebar--goto-row (kind key value)
+  "Select the first KIND row with KEY equal to VALUE, returning its position."
+  (let ((pos (save-excursion
+               (goto-char (point-min))
+               (catch 'found
+                 (while (not (eobp))
+                   (let ((entry (codex-sidebar--entry)))
+                     (when (and (eq kind (plist-get entry :kind))
+                                (equal value (plist-get entry key)))
+                       (throw 'found (point))))
+                   (forward-line 1))))))
+    (when pos (goto-char pos))))
+
+(defun codex-sidebar-next-entry (count)
+  "Move COUNT actionable rows forward, skipping headings and help."
+  (interactive "p")
+  (let ((step (if (< count 0) -1 1))
+        (left (abs count))
+        (target (point)))
+    (while (and (> left 0) (= (forward-line step) 0))
+      (when (codex-sidebar--entry)
+        (setq target (point))
+        (cl-decf left)))
+    (goto-char target)))
+
+(defun codex-sidebar-previous-entry (count)
+  "Move COUNT actionable rows backward."
+  (interactive "p")
+  (codex-sidebar-next-entry (- count)))
+
+(defun codex-sidebar-first-entry ()
+  "Jump to the first selectable row."
+  (interactive)
+  (goto-char (point-min))
+  (codex-sidebar-next-entry 1))
+
+(defun codex-sidebar-last-entry ()
+  "Jump to the last selectable row."
+  (interactive)
+  (goto-char (point-max))
+  (codex-sidebar-previous-entry 1))
+
+(defun codex-sidebar-parent ()
+  "Go to the chat's project, or collapse an expanded project."
+  (interactive)
+  (let* ((entry (codex-sidebar--entry))
+         (root (plist-get entry :root)))
+    (if (eq (plist-get entry :kind) 'project)
+        (when (member root codex-sidebar--expanded) (codex-sidebar-toggle-project))
+      (when root (codex-sidebar--goto-row 'project :root root)))))
+
+(defun codex-sidebar-expand-or-open ()
+  "Expand a project, enter its first row, or activate a chat."
+  (interactive)
+  (let ((entry (codex-sidebar--entry)))
+    (if (eq (plist-get entry :kind) 'project)
+        (if (member (plist-get entry :root) codex-sidebar--expanded)
+            (codex-sidebar-next-entry 1)
+          (codex-sidebar-toggle-project))
+      (codex-sidebar-activate))))
+
+;;;###autoload
+(defun codex-sidebar-toggle ()
+  "Focus the sidebar from a chat or editor.  Hide it when already focused."
+  (interactive)
+  (if (derived-mode-p 'codex-sidebar-mode)
+      (quit-window)
+    (codex-sidebar-open)))
+
 ;;;###autoload
 (defun codex-sidebar-open ()
   "Open the chat sidebar with the current Projectile project selected.
 Outside a Projectile project, use the current directory as a temporary project."
   (interactive)
-  (let ((project (codex-sidebar--context)))
+  (let ((thread-id codex-sidebar-thread-id)
+        (project (if codex-sidebar-project-root
+                     (list :root codex-sidebar-project-root
+                           :name (file-name-nondirectory
+                                  (directory-file-name codex-sidebar-project-root)))
+                   (codex-sidebar--context))))
     (codex-sidebar--load-state)
     (codex-sidebar--remember project)
     (setq codex-sidebar--selected (plist-get project :root))
     (cl-pushnew codex-sidebar--selected codex-sidebar--expanded :test #'equal)
     (codex-sidebar--show)
     (codex-sidebar-refresh)
-    (goto-char (point-min))
-    (let ((found nil))
-      (while (and (not found) (not (eobp)))
-        (let ((entry (codex-sidebar--entry)))
-          (when (and (eq (plist-get entry :kind) 'project)
-                     (equal (plist-get entry :root) codex-sidebar--selected)) (setq found (point))))
-        (unless found (forward-line 1)))
-      (when found (goto-char found))))
+    (or (and thread-id (codex-sidebar--goto-row 'thread :id thread-id))
+        (codex-sidebar--goto-row 'project :root codex-sidebar--selected)))
   (add-hook 'window-selection-change-functions #'codex-sidebar--focus-refresh))
 
 (defun codex-sidebar-select-project ()
@@ -608,7 +707,7 @@ Outside a Projectile project, use the current directory as a temporary project."
 (defun codex-sidebar--terminal-sentinel (process event)
   ;; vterm's sentinel reads buffer-local settings, but can be called with an
   ;; unrelated buffer current.  Honor the Codex terminal's exit cleanup setting.
-  (when-let ((buffer (process-buffer process)))
+  (when-let* ((buffer (process-buffer process)))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer (vterm--sentinel process event)))))
 
@@ -617,39 +716,93 @@ Outside a Projectile project, use the current directory as a temporary project."
 Ordinary directories are left alone.  A Git worktree's .git file also
 counts as a repository, and Projectile's ignored projects are respected."
   (unless (file-remote-p directory)
-    (when-let ((root (locate-dominating-file directory ".git")))
+    (when-let* ((root (locate-dominating-file directory ".git")))
       (projectile-add-known-project (codex-sidebar--directory root)))))
 
+(defun codex-sidebar--start-vterm (args)
+  "Run Codex with ARGS in the current buffer via vterm."
+  (unless (require 'vterm nil t)
+    (user-error "Install vterm or set codex-sidebar-terminal-backend to ghostel"))
+  (let ((vterm-shell (mapconcat #'shell-quote-argument
+                                (cons codex-sidebar-executable args) " "))
+        (vterm-exit-functions (cons #'codex-sidebar--terminal-exit vterm-exit-functions))
+        (vterm-kill-buffer-on-exit t)
+        (vterm-buffer-name-string nil))
+    (vterm-mode)
+    (setq-local vterm-kill-buffer-on-exit t
+                vterm-buffer-name-string nil
+                vterm-eval-cmds nil
+                vterm-enable-manipulate-selection-data-by-osc52 nil)
+    (add-hook 'vterm-exit-functions #'codex-sidebar--terminal-exit nil t)
+    (set-process-sentinel (get-buffer-process (current-buffer))
+                          #'codex-sidebar--terminal-sentinel)))
+
+(defun codex-sidebar--start-ghostel (args)
+  "Run Codex with literal ARGS in the current buffer via libghostty-vt."
+  (unless (and (require 'ghostel nil t) (fboundp 'ghostel-exec))
+    (user-error "Install Ghostel with ghostel-exec or select the vterm backend"))
+  ;; Ghostel owns the native PTY event pipe and its sentinel.
+  (ghostel-exec (current-buffer) codex-sidebar-executable args)
+  (setq-local ghostel-kill-buffer-on-exit t
+              ghostel-buffer-name-function nil
+              ghostel-eval-cmds nil
+              ghostel-enable-osc52 nil)
+  (add-hook 'ghostel-exit-functions #'codex-sidebar--terminal-exit nil t))
+
+(defun codex-sidebar--forget-terminal ()
+  "Forget a manually killed terminal, including a pending new chat."
+  (when (eq (gethash codex-sidebar-thread-id codex-sidebar--terminals)
+            (current-buffer))
+    (remhash codex-sidebar-thread-id codex-sidebar--terminals)
+    (codex-sidebar--terminal-exit (current-buffer) nil)))
+
+(defun codex-sidebar--launch (thread root fresh)
+  "Display and start THREAD in ROOT, omitting resume for a FRESH chat."
+  (unless (executable-find codex-sidebar-executable)
+    (user-error "Cannot find %s" codex-sidebar-executable))
+  (let* ((id (gethash "id" thread))
+         (args (append (unless fresh '("resume")) (list "--cd" root)
+                       (when codex-sidebar-remote-endpoint
+                         (list "--remote" codex-sidebar-remote-endpoint))
+                       codex-sidebar-cli-arguments (unless fresh (list id))))
+         (layout (current-window-configuration))
+         (buffer (generate-new-buffer
+                  (format "*codex %s %.8s*"
+                          (file-name-nondirectory (directory-file-name root)) id)))
+         started)
+    (unwind-protect
+        (progn
+          ;; Both terminal emulators size the PTY from the displayed window.
+          (pop-to-buffer buffer '((display-buffer-use-some-window display-buffer-pop-up-window)))
+          (setq default-directory root)
+          (pcase codex-sidebar-terminal-backend
+            ('ghostel (codex-sidebar--start-ghostel args))
+            ('vterm (codex-sidebar--start-vterm args))
+            (_ (user-error "Unknown Codex terminal backend: %s" codex-sidebar-terminal-backend)))
+          ;; The server may have assigned a real ID while the terminal started.
+          (setq-local codex-sidebar-thread-id (gethash "id" thread)
+                      codex-sidebar-project-root root)
+          (add-hook 'kill-buffer-hook #'codex-sidebar--forget-terminal nil t)
+          (puthash codex-sidebar-thread-id buffer codex-sidebar--terminals)
+          (setq started t)
+          (run-hooks 'codex-sidebar-terminal-hook))
+      (unless started
+        (when (buffer-live-p buffer) (kill-buffer buffer))
+        (set-window-configuration layout)))))
+
 (defun codex-sidebar--open-thread (thread &optional fresh)
-  (require 'vterm)
+  "Show THREAD's live terminal, or open it with the configured backend.
+If FRESH, start a new chat."
   (let* ((id (codex-sidebar--get thread "id"))
          (root (codex-sidebar--thread-root thread))
          (existing (codex-sidebar--live-buffer id)))
-    (unless (and root (file-directory-p root)) (user-error "Chat directory no longer exists: %s" root))
     (if existing
         (pop-to-buffer existing '((display-buffer-use-some-window display-buffer-pop-up-window)))
-      (when-let ((old (gethash id codex-sidebar--terminals)))
+      (unless (and root (file-directory-p root))
+        (user-error "Chat directory no longer exists: %s" root))
+      (when-let* ((old (gethash id codex-sidebar--terminals)))
         (when (buffer-live-p old) (kill-buffer old)))
-      (let* ((buffer (generate-new-buffer
-                      (format "*codex %s %s*" (file-name-nondirectory (directory-file-name root)) (substring id 0 (min 8 (length id))))))
-             (command (append (list codex-sidebar-executable)
-                              (unless fresh '("resume")) (list "--cd" root)
-                              (and codex-sidebar-remote-endpoint (list "--remote" codex-sidebar-remote-endpoint))
-                              codex-sidebar-cli-arguments (unless fresh (list id))))
-             (vterm-shell (mapconcat #'shell-quote-argument command " "))
-             (vterm-exit-functions (cons #'codex-sidebar--terminal-exit vterm-exit-functions))
-             (vterm-kill-buffer-on-exit t) (vterm-buffer-name-string nil))
-        (pop-to-buffer buffer '((display-buffer-use-some-window display-buffer-pop-up-window)))
-        (setq default-directory root)
-        (vterm-mode)
-        (setq-local codex-sidebar-thread-id id codex-sidebar-project-root root
-                    vterm-kill-buffer-on-exit t vterm-buffer-name-string nil
-                    vterm-exit-functions (cl-adjoin #'codex-sidebar--terminal-exit vterm-exit-functions))
-        (set-process-sentinel (get-buffer-process buffer) #'codex-sidebar--terminal-sentinel)
-        ;; A very fast server may announce the ID while vterm is initializing.
-        (setq id (gethash "id" thread))
-        (setq codex-sidebar-thread-id id)
-        (puthash id buffer codex-sidebar--terminals)))
+      (codex-sidebar--launch thread root fresh))
     (run-hook-with-args 'codex-sidebar-project-open-hook root)
     (codex-sidebar--render)))
 
@@ -670,22 +823,62 @@ counts as a repository, and Projectile's ignored projects are respected."
        (puthash "id" (format "pending:%s:%s" (float-time) (cl-incf codex-sidebar--sequence)) thread)
        (push thread codex-sidebar--drafts)
        (push thread codex-sidebar--threads)
-       (codex-sidebar--open-thread thread t)))
+       (condition-case err
+           (codex-sidebar--open-thread thread t)
+         ((error quit)
+          (unless (codex-sidebar--live-buffer (gethash "id" thread))
+            (setq codex-sidebar--starting (delete root codex-sidebar--starting)
+                  codex-sidebar--drafts (delq thread codex-sidebar--drafts)
+                  codex-sidebar--threads (delq thread codex-sidebar--threads)))
+          (signal (car err) (cdr err))))))
    (lambda (error-text)
      (setq codex-sidebar--starting (delete root codex-sidebar--starting))
      (codex-sidebar--error error-text))))
 
-(defun codex-sidebar-search ()
-  "Find a saved chat by title and project using completion."
-  (interactive)
-  (let* ((candidates
+(defun codex-sidebar--read-chat (show-ids)
+  "Offer chat titles and directories in history order, with IDs if SHOW-IDS."
+  (let* ((counts (make-hash-table :test #'equal))
+         (codex-sidebar--directory-cache (make-hash-table :test #'equal))
+         (candidates
           (mapcar (lambda (thread)
-                    (cons (format "%s  [%s]  %s" (codex-sidebar--title thread)
-                                  (or (codex-sidebar--thread-root thread) "unknown directory")
-                                  (codex-sidebar--get thread "id")) thread))
+                    (let* ((root (codex-sidebar--thread-root thread))
+                           (label (format "%s  [%s]" (codex-sidebar--title thread)
+                                          (if root (abbreviate-file-name root)
+                                            "unknown directory"))))
+                      (cl-incf (gethash label counts 0))
+                      (cons label thread)))
                   codex-sidebar--threads))
-         (choice (completing-read "Codex chat: " candidates nil t)))
-    (when-let ((thread (cdr (assoc choice candidates)))) (codex-sidebar--open-thread thread))))
+         (completion-extra-properties '(:display-sort-function identity
+                                        :cycle-sort-function identity)))
+    (dolist (pair candidates)
+      (when (or show-ids (> (gethash (car pair) counts) 1))
+        (setcar pair (concat (car pair) "  " (gethash "id" (cdr pair))))))
+    (if (null candidates)
+        (message "No saved Codex chats")
+      (let ((choice (completing-read "Codex chat: " candidates nil t)))
+        (when-let* ((thread (cdr (assoc choice candidates))))
+          (codex-sidebar--open-thread thread))))))
+
+;;;###autoload
+(defun codex-sidebar-search (&optional show-ids)
+  "Find a chat by title or project, even before opening the sidebar.
+With prefix SHOW-IDS, include full IDs for all chats, not just duplicates."
+  (interactive "P")
+  (if codex-sidebar--threads
+      (codex-sidebar--read-chat show-ids)
+    (let ((window (selected-window))
+          (buffer (window-buffer)))
+      (message "Loading Codex chats…")
+      (codex-sidebar-refresh
+       (lambda ()
+         ;; Don't enter the minibuffer in a process filter or steal focus
+         ;; if the user moved elsewhere while waiting for the first page.
+         (run-at-time 0 nil
+                      (lambda ()
+                        (when (and (eq window (selected-window))
+                                   (eq buffer (window-buffer))
+                                   (not (active-minibuffer-window)))
+                          (codex-sidebar--read-chat show-ids)))))))))
 
 (defun codex-sidebar-rename-chat ()
   "Rename the saved chat on the current line."
@@ -730,6 +923,27 @@ counts as a repository, and Projectile's ignored projects are respected."
 (define-derived-mode codex-sidebar-mode special-mode "Codex"
   "Navigate saved Codex chats grouped by Projectile project."
   (setq-local truncate-lines t cursor-type 'box))
+
+;; Give Evil a local prefix map for g.  Overriding the whole special-mode
+;; map would mask gg and other motion keys, including Doom's leader.
+(with-eval-after-load 'evil
+  (evil-set-initial-state 'codex-sidebar-mode 'motion)
+  (evil-define-key* 'motion codex-sidebar-mode-map
+    "j" #'codex-sidebar-next-entry
+    "k" #'codex-sidebar-previous-entry
+    "h" #'codex-sidebar-parent
+    "l" #'codex-sidebar-expand-or-open
+    "gg" #'codex-sidebar-first-entry
+    "G" #'codex-sidebar-last-entry
+    "gr" #'codex-sidebar-refresh
+    "q" #'quit-window
+    (kbd "RET") #'codex-sidebar-activate
+    (kbd "TAB") #'codex-sidebar-toggle-project
+    "n" #'codex-sidebar-new-chat
+    "p" #'codex-sidebar-select-project
+    "/" #'codex-sidebar-search
+    "r" #'codex-sidebar-rename-chat
+    "a" #'codex-sidebar-archive-chat))
 
 (provide 'codex-sidebar)
 ;;; codex-sidebar.el ends here
