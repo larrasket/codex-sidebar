@@ -123,6 +123,7 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 | `C-c ]` / `C-c [` | Next / previous thread, wrapping at the ends |
 | `gt` / `gT` in Evil normal state | Next / previous thread |
 | `M-↑` or `C-c ↑` | Jump to the start of the latest reply |
+| `j` / `k` after a reply jump | Scroll one line toward newer / older messages |
 | `M-↓` or `C-c ↓` | Return to the bottom and follow new output |
 | `C-y` / `C-e` in Evil normal or insert state | Scroll one line toward older / newer messages |
 | `C-u` / `C-d` in Evil normal or insert state | Scroll half a window toward older / newer messages |
@@ -134,8 +135,13 @@ Direct `C-[` requires graphical Emacs with Evil's Escape decoding active
 Physical Escape keeps its existing behavior. Use `C-c [` on text terminals.
 
 On a Mac with Command mapped to Meta, press `⌘↑` to read from the start
-of the latest reply, then scroll with `C-d`, `C-e` or the mouse. Press
-`⌘↓` to follow new output again. The jump works in the open terminal,
+of the latest reply. Use `j` to scroll down and `k` to scroll up in either
+Evil normal or insert state. You can mix these with the mouse wheel and
+the Ctrl scroll keys. Press `⌘↓` to follow new output and restore ordinary
+key bindings. Any other non-scrolling command also restores them and
+runs as usual. These temporary keys apply only to the current thread.
+
+The jump works in the open terminal,
 paging back to the latest left-margin `•` marker. Indented list bullets
 are skipped. Another command cancels the search. If the reply already fits,
 it stays visible without moving the transcript.

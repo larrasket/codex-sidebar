@@ -1869,10 +1869,29 @@ Default to the current tab.  Honor the terminal's normal kill queries."
          (* blank) line-end)
      nil t)))
 
+(define-minor-mode codex-sidebar--reply-scroll-mode
+  "Temporarily scroll the current reply with j and k."
+  :interactive nil
+  :lighter nil
+  :keymap (define-keymap "j" #'codex-sidebar-scroll-line-down
+                         "k" #'codex-sidebar-scroll-line-up)
+  (if codex-sidebar--reply-scroll-mode
+      (add-hook 'pre-command-hook #'codex-sidebar--check-reply-scroll nil t)
+    (remove-hook 'pre-command-hook #'codex-sidebar--check-reply-scroll t)))
+
+(defun codex-sidebar--check-reply-scroll ()
+  "Restore ordinary input on the first command unrelated to scrolling."
+  (unless (or (memq this-command '(codex-sidebar-scroll-line-down codex-sidebar-scroll-line-up
+                                   codex-sidebar-scroll-down codex-sidebar-scroll-up
+                                   digit-argument universal-argument evil-digit-argument))
+              (memq (event-basic-type last-command-event) '(wheel-up wheel-down mouse-4 mouse-5)))
+    (codex-sidebar--reply-scroll-mode -1)))
+
 (defun codex-sidebar-bottom ()
   "Return to the latest output and follow the conversation."
   (interactive)
   (codex-sidebar--cancel-reply-jump)
+  (codex-sidebar--reply-scroll-mode -1)
   (if (codex-sidebar--scrollback-p)
       (goto-char (point-max))
     (codex-sidebar--terminal-input "\e[1;5F"))) ; Ctrl-End
@@ -1910,7 +1929,7 @@ Never block Emacs while waiting for a terminal redraw or an SSH round trip."
                                buffer window page before deadline)))))))))
 
 (defun codex-sidebar-last-reply ()
-  "Show the beginning of the latest Codex reply in the current terminal."
+  "Show the latest reply from the beginning and scroll with j and k."
   (interactive)
   (codex-sidebar--cancel-reply-jump)
   (if (codex-sidebar--scrollback-p)
@@ -1918,7 +1937,8 @@ Never block Emacs while waiting for a terminal redraw or an SSH round trip."
         (goto-char start)
         (set-window-start nil start))
     (when (codex-sidebar--away-from-bottom-p) (codex-sidebar-bottom))
-    (codex-sidebar--seek-reply (current-buffer) (selected-window) 0 nil (+ (float-time) 1.5))))
+    (codex-sidebar--seek-reply (current-buffer) (selected-window) 0 nil (+ (float-time) 1.5)))
+  (codex-sidebar--reply-scroll-mode 1))
 
 (defun codex-sidebar-scroll-line-up (count)
   "Scroll toward older messages by COUNT lines."
@@ -2053,6 +2073,8 @@ Leave the prompt in the composer for review."
   (codex-sidebar--terminal-usage codex-sidebar-terminal-mode)
   (if codex-sidebar-terminal-mode
       (add-hook 'window-buffer-change-functions #'codex-sidebar--remember-tab nil t)
+    (codex-sidebar--cancel-reply-jump)
+    (codex-sidebar--reply-scroll-mode -1)
     (remove-hook 'window-buffer-change-functions #'codex-sidebar--remember-tab t))
   (cond
    ((and codex-sidebar-terminal-mode (not codex-sidebar--tab-order))
@@ -2102,6 +2124,9 @@ Keep Meta keys and terminal-frame escape sequences intact."
     (kbd "C-e") #'codex-sidebar-scroll-line-down
     (kbd "C-u") #'codex-sidebar-scroll-up
     (kbd "C-d") #'codex-sidebar-scroll-down)
+  (evil-define-minor-mode-key '(normal insert) 'codex-sidebar--reply-scroll-mode
+    "j" #'codex-sidebar-scroll-line-down
+    "k" #'codex-sidebar-scroll-line-up)
   (evil-define-minor-mode-key 'normal 'codex-sidebar-terminal-mode
     "gt" #'codex-sidebar-next-tab
     "gT" #'codex-sidebar-previous-tab))
