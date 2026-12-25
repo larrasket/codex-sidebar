@@ -616,6 +616,10 @@
           (should (derived-mode-p 'codex-sidebar-mode))
           (should (equal (plist-get (codex-sidebar--entry) :id) "two"))
           (should (eq (window-parameter nil 'window-side) 'left))
+          (call-interactively (key-binding (kbd "<backtab>")))
+          (should (eq (selected-window) editor))
+          (should (get-buffer-window "*Codex*"))
+          (select-window (get-buffer-window "*Codex*"))
           (codex-sidebar-toggle)
           (should-not (get-buffer-window "*Codex*"))
           (should (eq (selected-window) editor))
@@ -891,8 +895,10 @@ board.writeObjects(objects);")
         (let ((header (buffer-substring-no-properties (point-min) (save-excursion
                               (goto-char (point-min)) (line-end-position)))))
           (should-not (string-match-p "Codex" header))
-          (should (string-match-p "5 chats.*1 working.*1 waiting" header)))
+          (should (string-match-p "5 threads.*1 working.*1 waiting" header)))
         (should-not (string-match-p "Current project" (buffer-string)))
+        (should (string-match-p "New thread" (buffer-string)))
+        (should-not (string-match-p "chats?" (buffer-string)))
         (should (equal (codex-sidebar-test--rows 'thread 'pinned) '("pinned")))
         (should (equal (codex-sidebar-test--rows 'thread 'recents)
                        '("waiting" "unread" "working" "idle")))
@@ -1030,6 +1036,105 @@ board.writeObjects(objects);")
           (should (= 1 calls))
           (kill-buffer "*Codex*")
           (should-not codex-sidebar--poll-timer))))))
+
+
+(ert-deftest codex-sidebar-scroll-keys-win-when-evil-ghostel-loads-after-sidebar ()
+  (skip-unless (and (locate-library "ghostel-module") (require 'evil-ghostel nil t)))
+  (save-window-excursion
+    (let ((buffer (generate-new-buffer " *codex-key-order*")))
+      (unwind-protect
+          (progn
+            (switch-to-buffer buffer)
+            (ghostel-exec buffer "/bin/cat")
+            (evil-local-mode 1)
+            (evil-insert-state)
+            (evil-ghostel-mode 1)
+            ;; Ghostel can be autoloaded after the sidebar and have the
+            ;; first ordinary minor-mode map in the buffer.
+            (let ((minor-mode-map-alist
+                   (cons (assq 'evil-ghostel-mode minor-mode-map-alist)
+                         (assq-delete-all 'evil-ghostel-mode (copy-sequence minor-mode-map-alist)))))
+              (codex-sidebar-terminal-mode 1)
+              (dolist (pair '(("C-y" . codex-sidebar-scroll-line-up)
+                              ("C-e" . codex-sidebar-scroll-line-down)
+                              ("C-u" . codex-sidebar-scroll-up)
+                              ("C-d" . codex-sidebar-scroll-down)))
+                (should (eq (key-binding (kbd (car pair))) (cdr pair))))
+              (codex-sidebar-terminal-mode -1)
+              (should-not (eq (key-binding (kbd "C-d")) #'codex-sidebar-scroll-down))))
+        (when-let* ((process (get-buffer-process buffer)))
+          (set-process-query-on-exit-flag process nil))
+        (kill-buffer buffer)))))
+
+
+(ert-deftest codex-sidebar-direct-brackets-preserve-escape-and-switch-threads ()
+  (skip-unless (require 'evil nil t))
+  (codex-sidebar-test--isolated
+    (let* ((a (generate-new-buffer " *thread A*"))
+           (b (generate-new-buffer " *thread B*"))
+           (p1 (make-pipe-process :name "a" :buffer a :noquery t))
+           (p2 (make-pipe-process :name "b" :buffer b :noquery t)))
+      (unwind-protect
+          (save-window-excursion
+            (dolist (pair (list (cons "a" a) (cons "b" b)))
+              (switch-to-buffer (cdr pair))
+              (puthash (car pair) (cdr pair) codex-sidebar--terminals)
+              (setq-local codex-sidebar-thread-id (car pair))
+              (evil-local-mode 1)
+              (codex-sidebar-terminal-mode 1))
+            (dolist (state '(normal insert))
+              (switch-to-buffer b)
+              (evil-change-state state)
+              (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                        ((symbol-function 'this-single-command-keys) (lambda () [27])))
+                (let ((decoded (codex-sidebar--decode-bracket nil)))
+                  (should (vectorp decoded))
+                  (call-interactively (key-binding decoded))))
+              (should (eq (current-buffer) a))
+              (evil-change-state state)
+              (should-not (eq (key-binding [escape]) #'codex-sidebar-previous-tab))
+              (call-interactively (key-binding (kbd "C-]")))
+              (should (eq (current-buffer) b))
+              (should (eq (key-binding (kbd "C-c 1")) #'codex-sidebar-select-tab))))
+        (delete-process p1) (delete-process p2)
+        (kill-buffer a) (kill-buffer b)))))
+
+(ert-deftest codex-sidebar-notices-report-changes-on-open-threads-once ()
+  (codex-sidebar-test--isolated
+    (let* ((buffer (generate-new-buffer " *open thread*"))
+           (process (make-pipe-process :name "open" :buffer buffer :noquery t))
+           (thread (codex-sidebar-test--thread "a" directory "Do not expose this title"))
+           (other (codex-sidebar-test--thread "b" directory "Unrelated"))
+           (codex-sidebar--threads (list thread other))
+           (codex-sidebar--activities (make-hash-table :test #'equal))
+           (notices nil)
+           (codex-sidebar-notify-function (lambda (event _buffer) (push event notices))))
+      (unwind-protect
+          (progn
+            (puthash "a" buffer codex-sidebar--terminals)
+            (codex-sidebar--observe-activity)
+            (should-not notices)
+            (dolist (flags '(nil ("waitingOnApproval") ("waitingOnApproval") nil ("waitingOnUserInput") nil))
+              (dolist (id '("a" "b"))
+                (codex-sidebar--dispatch
+                 (codex-sidebar-test--object
+                  "method" "thread/status/changed" "params"
+                  (codex-sidebar-test--object "threadId" id "status"
+                                              (codex-sidebar-test--object "type" "active" "activeFlags" flags))))))
+            (puthash "status" (codex-sidebar-test--object "type" "idle") thread)
+            (codex-sidebar--observe-activity)
+            (codex-sidebar--observe-activity)
+            ;; A short turn can begin and end between two metadata checks.
+            (dolist (method '("turn/started" "turn/completed"))
+              (codex-sidebar--dispatch
+               (codex-sidebar-test--object
+                "method" method "params"
+                (codex-sidebar-test--object "threadId" "a" "turn"
+                                            (codex-sidebar-test--object "status" "completed")))))
+            (codex-sidebar--observe-activity)
+            (should (equal (nreverse notices) '(approval input completed completed))))
+        (delete-process process)
+        (kill-buffer buffer)))))
 
 
 ;;; codex-sidebar-test.el ends here

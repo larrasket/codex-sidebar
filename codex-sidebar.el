@@ -1,12 +1,12 @@
-;;; codex-sidebar.el --- Project and chat navigation for Codex CLI -*- lexical-binding: t; -*-
+;;; codex-sidebar.el --- Project and thread navigation for Codex CLI -*- lexical-binding: t; -*-
 
 ;; Author: Florian Margaine
-;; Version: 0.4.0
+;; Version: 0.4.1
 ;; Package-Requires: ((emacs "29.1") (projectile "2.8.0"))
 ;; Keywords: tools, terminals
 
 ;;; Commentary:
-;; A project/chat sidebar backed by Codex app-server metadata.  Conversations
+;; A project/thread sidebar backed by Codex app-server metadata.  Conversations
 ;; run in Ghostel or vterm buffers.  No transcripts or credentials are copied.
 ;; Entry point: `codex-sidebar-open'.
 
@@ -18,6 +18,7 @@
 (require 'seq)
 (require 'tab-line)
 (require 'projectile)
+(declare-function evil-define-minor-mode-key "evil-core" (state mode key def &rest bindings))
 (declare-function evil-normalize-keymaps "evil-core" (&optional state))
 (declare-function evil-set-initial-state "evil-core" (mode state))
 (declare-function evil-define-key* "evil-core" (state keymap key def &rest bindings))
@@ -39,13 +40,13 @@
 (defvar ghostel-eval-cmds)
 (defvar ghostel-enable-osc52)
 
-(defgroup codex-sidebar nil "Codex projects and saved chats." :group 'tools)
+(defgroup codex-sidebar nil "Codex projects and saved threads." :group 'tools)
 (defcustom codex-sidebar-executable "codex" "Codex CLI executable." :type 'string)
 (defcustom codex-sidebar-server-arguments '("app-server" "proxy")
   "Arguments for the metadata process.  These never start an inference turn."
   :type '(repeat string))
 (defcustom codex-sidebar-terminal-backend 'vterm
-  "Terminal to use for newly opened chats.  Live chats keep their backend.
+  "Terminal to use for newly opened threads.  Live threads keep their backend.
 Install the selected package and its native module separately."
   :type '(choice (const :tag "vterm" vterm)
                  (const :tag "Ghostel (libghostty-vt)" ghostel)))
@@ -53,26 +54,26 @@ Install the selected package and its native module separately."
   "Hook run once in each new terminal after its thread and root are set."
   :type 'hook)
 (defcustom codex-sidebar-cli-arguments nil
-  "Additional CLI arguments for interactive chats." :type '(repeat string))
+  "Additional CLI arguments for interactive threads." :type '(repeat string))
 (defcustom codex-sidebar-remote-endpoint "unix://"
-  "Shared endpoint for terminal chats.  Nil uses the CLI's local resume path."
+  "Shared endpoint for terminal threads.  Nil uses the CLI's local resume path."
   :type '(choice (const nil) string))
 (defcustom codex-sidebar-width 42 "Sidebar width in columns." :type 'integer)
-(defcustom codex-sidebar-history-limit 500 "Maximum recent chats to fetch." :type 'integer)
+(defcustom codex-sidebar-history-limit 500 "Maximum recent threads to fetch." :type 'integer)
 (defcustom codex-sidebar-refresh-interval 5
   "Seconds between metadata checks while visible.  Zero disables checks."
   :type 'natnum)
 (defcustom codex-sidebar-project-chat-count 6
-  "Number of chats to show before the Show more action in a project."
+  "Number of threads to show before the Show more action in a project."
   :type 'natnum)
-(defcustom codex-sidebar-recent-count 12 "Chats shown in the Recent section." :type 'integer)
+(defcustom codex-sidebar-recent-count 12 "Threads shown in the Recent section." :type 'integer)
 (defcustom codex-sidebar-request-timeout 30 "RPC timeout in seconds." :type 'number)
 (defcustom codex-sidebar-state-file (locate-user-emacs-file "codex-sidebar-state.eld")
   "File holding chosen folders, sort order and folded groups."
   :type 'file)
 (defcustom codex-sidebar-project-open-hook '(codex-sidebar-register-project)
-  "Hook run after opening a new, resumed, or already running chat.
-Each function receives the chat directory as its only argument.
+  "Hook run after opening a new, resumed, or already running thread.
+Each function receives the thread directory as its only argument.
 By default, register its Git repository in Projectile's known projects."
   :type 'hook)
 
@@ -299,6 +300,8 @@ By default, register its Git repository in Projectile's known projects."
      ((member (codex-sidebar--get message-object "method")
               '("thread/started" "thread/archived" "thread/name/updated"
                 "thread/section/changed" "thread/project/updated" "turn/completed" "turn/started"))
+      (when (member (gethash "method" message-object) '("turn/started" "turn/completed"))
+        (codex-sidebar--update-thread (gethash "method" message-object) (gethash "params" message-object)))
       (when (equal (codex-sidebar--get message-object "method") "thread/started")
         (codex-sidebar--adopt-thread
          (codex-sidebar--get (codex-sidebar--get message-object "params") "thread")))
@@ -394,7 +397,7 @@ By default, register its Git repository in Projectile's known projects."
 (defun codex-sidebar--initialize ()
     (codex-sidebar--rpc-now
      "initialize" '((clientInfo . ((name . "codex_sidebar")
-                                   (title . "Emacs Codex Sidebar") (version . "0.4.0")))
+                                   (title . "Emacs Codex Sidebar") (version . "0.4.1")))
                      (capabilities . ((experimentalApi . t))))
      (lambda (_result)
        (codex-sidebar--send '((method . "initialized")))
@@ -455,6 +458,51 @@ By default, register its Git repository in Projectile's known projects."
              (codex-sidebar--schedule-render)))))
      #'ignore)))
 
+(defcustom codex-sidebar-notify-function nil
+  "Function called with EVENT and BUFFER for an open thread's activity.
+EVENT is one of `completed', `input', `approval' or `error'.  Set this to
+`codex-sidebar-notify' for Emacs messages and macOS desktop notifications."
+  :type '(choice (const :tag "Off" nil) (function :tag "Notification function")))
+
+(defvar codex-sidebar--activities (make-hash-table :test #'equal))
+
+(defun codex-sidebar-notify (event buffer)
+  "Notify about EVENT in BUFFER without publishing conversation content."
+  (let* ((index (cl-position buffer (codex-sidebar--chat-buffers)))
+         (label (if index (format "Thread %d" (1+ index)) "Thread"))
+         (body (pcase event
+                 ('approval "Approval required")
+                 ('input "Waiting for your reply")
+                 ('error "The turn failed")
+                 ('completed "Turn complete")))
+         (title (concat "Codex · " label)))
+    (message "%s — %s" title body)
+    (when (and (eq system-type 'darwin) (file-executable-p "/usr/bin/osascript"))
+      (make-process
+       :name "codex-sidebar-notify" :buffer nil :noquery t :connection-type 'pipe
+       :command (list "/usr/bin/osascript" "-e"
+                      "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run"
+                      body title)))))
+
+(defun codex-sidebar--observe-activity ()
+  "Track server transitions in live terminals, including polling updates."
+  (when codex-sidebar-notify-function
+    (let ((states (make-hash-table :test #'equal)))
+      (dolist (thread codex-sidebar--threads)
+        (when-let* ((id (codex-sidebar--get thread "id"))
+                    (buffer (codex-sidebar--live-buffer id)))
+          (let* ((before (gethash id codex-sidebar--activities))
+                 (after (codex-sidebar--activity thread))
+                 (event (cond ((memq after '(approval input error)) after)
+                              ((and (eq before 'working) (memq after '(idle unread)))
+                               'completed))))
+            (puthash id after states)
+            (when (and event before (not (eq before after)))
+              (condition-case err
+                  (funcall codex-sidebar-notify-function event buffer)
+                (error (message "Thread notification failed: %s" (error-message-string err))))))))
+      (setq codex-sidebar--activities states))))
+
 (defun codex-sidebar--update-thread (method params)
   "Apply a metadata notification without opening or resuming a thread."
   (let* ((id (codex-sidebar--get params "threadId"))
@@ -462,16 +510,27 @@ By default, register its Git repository in Projectile's known projects."
                                   :key (lambda (item) (gethash "id" item))))))
     (when thread
       (pcase method
+        ((or "turn/started" "turn/completed")
+         (let ((status (make-hash-table :test #'equal))
+               (result (codex-sidebar--get (gethash "turn" params) "status")))
+           (when (equal result "interrupted") (remhash id codex-sidebar--activities))
+           (puthash "type" (cond ((equal method "turn/started") "active")
+                                 ((equal result "failed") "systemError")
+                                 (t "idle"))
+                    status)
+           (puthash "status" status thread)))
         ("thread/status/changed" (puthash "status" (gethash "status" params) thread))
         ("thread/readState/changed" (puthash "readState" (gethash "readState" params) thread))
         ("thread/settings/updated"
          (when-let* ((model (codex-sidebar--get (gethash "threadSettings" params) "model")))
            (puthash "model" model thread))))
+      (codex-sidebar--observe-activity)
       (codex-sidebar--schedule-render))))
 
 (defun codex-sidebar--poll ()
-  "Catch activity in other clients while the sidebar is on screen."
-  (when (and (get-buffer "*Codex*") (get-buffer-window "*Codex*" 'visible)
+  "Refresh visible history or monitor open terminals for notifications."
+  (when (and (or (and (get-buffer "*Codex*") (get-buffer-window "*Codex*" 'visible))
+                 (and codex-sidebar-notify-function (codex-sidebar--chat-buffers)))
              codex-sidebar--ready (not codex-sidebar--refreshing)
              (not (active-minibuffer-window))
              (> codex-sidebar-refresh-interval 0)
@@ -489,10 +548,11 @@ By default, register its Git repository in Projectile's known projects."
     (setq codex-sidebar--poll-timer
           (run-at-time codex-sidebar-refresh-interval codex-sidebar-refresh-interval
                        #'codex-sidebar--poll))
-    (add-hook 'kill-buffer-hook #'codex-sidebar--stop-poll nil t)))
+    (when (derived-mode-p 'codex-sidebar-mode)
+      (add-hook 'kill-buffer-hook #'codex-sidebar--stop-poll nil t))))
 
 (defun codex-sidebar-refresh (&optional on-ready)
-  "Refresh saved chats, then call ON-READY on success.
+  "Refresh saved threads, then call ON-READY on success.
 Keep the current view on error."
   (interactive)
   (when (and (called-interactively-p 'interactive) codex-sidebar--ready)
@@ -518,7 +578,7 @@ Keep the current view on error."
              (next (codex-sidebar--get result "nextCursor")))
          (if (and next (< (length threads) codex-sidebar-history-limit))
              (codex-sidebar--fetch-page generation next threads on-ready)
-           ;; Codex indexes a new chat only after its first user message.  Keep
+           ;; Codex indexes a new thread only after its first user message.  Keep
            ;; empty tabs visible only while their terminal is still open.
            (setq codex-sidebar--drafts
                  (cl-remove-if
@@ -531,7 +591,8 @@ Keep the current view on error."
                                         (member (codex-sidebar--thread-root draft) codex-sidebar--starting)))))))
                   codex-sidebar--drafts))
            (setq codex-sidebar--threads (append codex-sidebar--drafts threads) codex-sidebar--refreshing nil
-                 codex-sidebar--status (format "%d chats%s" (length threads) (if next " (history limit reached)" "")))
+                 codex-sidebar--status (format "%d threads%s" (length threads) (if next " (history limit reached)" "")))
+           (codex-sidebar--observe-activity)
            (codex-sidebar--schedule-render)
            (when on-ready (funcall on-ready))))))
    (lambda (error-text)
@@ -568,7 +629,7 @@ Keep the current view on error."
   (let ((title (or (codex-sidebar--get thread "name") (codex-sidebar--get thread "preview"))))
     (if (and (stringp title) (not (string-empty-p (string-trim title))))
         (replace-regexp-in-string "[\n\r\t ]+" " " (string-trim title))
-      "New chat")))
+      "New thread")))
 
 (defun codex-sidebar--live-buffer (id)
   (let ((buffer (gethash id codex-sidebar--terminals)))
@@ -605,7 +666,7 @@ Keep the current view on error."
       (gethash "createdAt" thread) 0))
 
 (defun codex-sidebar--sorted-threads ()
-  "Sort a copy so the chat picker and server pagination keep their order."
+  "Sort a copy so the thread picker and server pagination keep their order."
   (cl-stable-sort (copy-sequence codex-sidebar--threads)
                   (lambda (a b)
                     (let ((x (codex-sidebar--priority a)) (y (codex-sidebar--priority b)))
@@ -626,7 +687,7 @@ Keep the current view on error."
           (t (format-time-string "%b %e" (seconds-to-time time))))))
 
 (defun codex-sidebar--columns (left right)
-  "Keep status visible even when the chat title is long."
+  "Keep status visible even when the thread title is long."
   (let* ((window (get-buffer-window (current-buffer) t))
          (width (1- (if window (window-body-width window) codex-sidebar-width)))
          (space (max 1 (- width (string-width right) 1)))
@@ -720,7 +781,7 @@ Keep the current view on error."
            :help (string-join (or (plist-get project :roots) (list root)) "\n"))
      'codex-sidebar-project-face)
     (when expanded
-      (codex-sidebar--row "    + New chat" (list :kind 'new :root root :project project :group root)
+      (codex-sidebar--row "    + New thread" (list :kind 'new :root root :project project :group root)
                           'font-lock-function-name-face)
       (let* ((full (member root codex-sidebar--full-projects))
              (extra (- (length threads) codex-sidebar-project-chat-count)))
@@ -745,9 +806,9 @@ Keep the current view on error."
              (propertize (format "%d working  %d waiting" working waiting) 'face 'shadow))
             "\n")
     (codex-sidebar--row
-     (codex-sidebar--columns "+ New chat" (propertize "n" 'face 'shadow)) '(:kind compose))
+     (codex-sidebar--columns "+ New thread" (propertize "n" 'face 'shadow)) '(:kind compose))
     (codex-sidebar--row
-     (codex-sidebar--columns "  Search chats" (propertize "/" 'face 'shadow)) '(:kind search))
+     (codex-sidebar--columns "  Search threads" (propertize "/" 'face 'shadow)) '(:kind search))
     (codex-sidebar--row
      (codex-sidebar--columns (concat "  Sort by " (if (eq codex-sidebar--sort 'priority) "priority" "recency"))
                              (propertize "s" 'face 'shadow))
@@ -765,14 +826,14 @@ Keep the current view on error."
         (when (and reveal (not (memq reveal shown))) (push reveal shown))
         (dolist (thread shown) (codex-sidebar--thread-row thread 'recents)))
       (when (> (length recent) codex-sidebar-recent-count)
-        (codex-sidebar--row "  View all chats…" '(:kind search :group recents) 'shadow)))
+        (codex-sidebar--row "  View all threads…" '(:kind search :group recents) 'shadow)))
     (insert "\n")
     (when (codex-sidebar--section 'projects "Projects" (length projects))
       (codex-sidebar--row (codex-sidebar--columns "  + Open project…" (propertize "p" 'face 'shadow))
                           '(:kind picker :group projects) 'font-lock-function-name-face)
       (dolist (p projects)
         (codex-sidebar--project-rows p (nreverse (gethash (plist-get p :root) groups)))))
-    (insert "\n" (propertize (concat "  TAB fold  n new  p project  s sort\n"
+    (insert "\n" (propertize (concat "  TAB fold  S-TAB return  n new  p project\n"
                                     "  / search  r rename  a archive  q hide\n") 'face 'shadow))))
 
 (defun codex-sidebar--render ()
@@ -795,7 +856,7 @@ Keep the current view on error."
         (codex-sidebar--contents projects)
         (goto-char (point-min))
         (while (not (eobp))
-          ;; A chat can occur in both Recent chats and an expanded project.
+          ;; A thread can occur in both Recent threads and an expanded project.
           ;; Restore the closest occurrence instead of always the first one.
           (when (and old-key
                      (equal old-key (codex-sidebar--entry-key (codex-sidebar--entry))))
@@ -813,12 +874,26 @@ Keep the current view on error."
             (set-window-start (car saved) start t)))))))
 
 (defun codex-sidebar--show ()
-  (let ((buffer (get-buffer-create "*Codex*")))
+  (let ((buffer (get-buffer-create "*Codex*"))
+        (origin (selected-window)))
     (with-current-buffer buffer (unless (derived-mode-p 'codex-sidebar-mode) (codex-sidebar-mode)))
     (select-window
      (display-buffer-in-side-window buffer `((side . left) (slot . 0) (window-width . ,codex-sidebar-width))))
+    (unless (eq origin (selected-window))
+      (set-window-parameter nil 'codex-sidebar-origin origin))
     (set-window-dedicated-p (selected-window) t)
     (codex-sidebar--render)))
+
+(defun codex-sidebar-return-to-panel ()
+  "Move back to the originating panel, leaving the sidebar open."
+  (interactive)
+  (let ((window (window-parameter nil 'codex-sidebar-origin)))
+    (unless (and (window-live-p window)
+                 (eq (window-frame window) (selected-frame))
+                 (not (eq window (selected-window))))
+      (setq window (get-mru-window nil nil t)))
+    (unless (window-live-p window) (user-error "No other panel in this frame"))
+    (select-window window)))
 
 (defun codex-sidebar--goto-row (kind key value)
   "Select the first KIND row with KEY equal to VALUE, returning its position."
@@ -888,14 +963,14 @@ Keep the current view on error."
 
 ;;;###autoload
 (defun codex-sidebar-toggle ()
-  "Focus the sidebar from a chat or editor.  Hide it when already focused."
+  "Focus the sidebar from a thread or editor.  Hide it when already focused."
   (interactive)
   (if (derived-mode-p 'codex-sidebar-mode)
       (quit-window)
     (codex-sidebar-open)))
 
 (defun codex-sidebar--reveal (id)
-  "Reveal chat ID without changing the user's saved section preferences."
+  "Reveal thread ID without changing the user's saved section preferences."
   (unless (codex-sidebar--goto-row 'thread :id id)
     (let* ((thread (cl-find id codex-sidebar--threads :test #'equal
                             :key (lambda (item) (gethash "id" item))))
@@ -913,7 +988,7 @@ Keep the current view on error."
 
 ;;;###autoload
 (defun codex-sidebar-open ()
-  "Focus the Codex sidebar, returning to the originating chat when possible."
+  "Focus the Codex sidebar, returning to the originating thread when possible."
   (interactive)
   (let ((thread-id codex-sidebar-thread-id))
     (codex-sidebar--load-state)
@@ -966,7 +1041,7 @@ Keep the current view on error."
     (codex-sidebar--goto-row 'project :root root)))
 
 (defun codex-sidebar-compose (&optional choose)
-  "Start a chat in this project.  With CHOOSE or outside a project, ask first."
+  "Start a thread in this project.  With CHOOSE or outside a project, ask first."
   (interactive "P")
   (let* ((entry (unless choose (codex-sidebar--entry)))
          (group (plist-get entry :group))
@@ -983,14 +1058,14 @@ Keep the current view on error."
     (codex-sidebar-new-chat root)))
 
 (defun codex-sidebar-toggle-sort ()
-  "Switch between priority and recency for chats in every section."
+  "Switch between priority and recency for threads in every section."
   (interactive)
   (setq codex-sidebar--sort (if (eq codex-sidebar--sort 'priority) 'recent 'priority))
   (codex-sidebar--save-state)
   (codex-sidebar--render))
 
 (defun codex-sidebar-activate ()
-  "Open a chat, toggle a section or activate the selected action."
+  "Open a thread, toggle a section or activate the selected action."
   (interactive)
   (let ((entry (codex-sidebar--entry)))
     (pcase (plist-get entry :kind)
@@ -1008,7 +1083,7 @@ Keep the current view on error."
       ((or 'project 'section) (codex-sidebar-toggle-project)))))
 
 (defun codex-sidebar-toggle-project ()
-  "Toggle the current section or project, or fold a chat's parent."
+  "Toggle the current section or project, or fold a thread's parent."
   (interactive)
   (let* ((entry (codex-sidebar--entry))
          (kind (plist-get entry :kind))
@@ -1031,14 +1106,14 @@ Keep the current view on error."
       (codex-sidebar--save-state)
       (codex-sidebar--render))))
 
-;;; Chat tabs
+;;; Thread tabs
 
 (defvar codex-sidebar--tab-counter 0)
 (defvar-local codex-sidebar--tab-order nil)
 (defvar-local codex-sidebar--old-tab-line nil)
 
 (defun codex-sidebar--chat-buffers ()
-  "List live chats in opening order, even after draft IDs change."
+  "List live threads in opening order, even after draft IDs change."
   (let (buffers)
     (maphash (lambda (id buffer)
                (when (and (codex-sidebar--live-buffer id)
@@ -1066,7 +1141,7 @@ Keep the current view on error."
                                       (truncate-string-to-width title 25 nil nil "…"))))))
 
 (defun codex-sidebar--format-tab (tab tabs)
-  "Show the full chat title and project on hover over TAB in TABS."
+  "Show the full thread title and project on hover over TAB in TABS."
   (propertize (tab-line-tab-name-format-default tab tabs)
               'help-echo (alist-get 'hint tab)))
 
@@ -1079,7 +1154,7 @@ Keep the current view on error."
     (tab-line-format)))
 
 (defun codex-sidebar-next-tab (&optional count)
-  "Select the chat COUNT tabs ahead in this window, wrapping at the end."
+  "Select the thread COUNT tabs ahead in this window, wrapping at the end."
   (interactive "p")
   (let* ((tabs (codex-sidebar--chat-buffers))
          (pos (cl-position (current-buffer) tabs)))
@@ -1087,20 +1162,20 @@ Keep the current view on error."
       (codex-sidebar-select-tab (1+ (mod (+ pos (or count 1)) (length tabs)))))))
 
 (defun codex-sidebar-previous-tab (&optional count)
-  "Select the chat COUNT tabs back in this window."
+  "Select the thread COUNT tabs back in this window."
   (interactive "p")
   (codex-sidebar-next-tab (- (or count 1))))
 
 (defun codex-sidebar-select-tab (number)
-  "Select the open chat numbered NUMBER in the current window."
+  "Select the open thread numbered NUMBER in the current window."
   (interactive (list (if (and (integerp last-command-event)
                               (<= ?1 last-command-event ?9))
                          (- last-command-event ?0)
-                       (read-number "Chat tab: "))))
+                       (read-number "Thread tab: "))))
   (let ((buffer (and (integerp number) (> number 0)
                      (nth (1- number) (codex-sidebar--chat-buffers))))
         (switch-to-buffer-obey-display-actions nil))
-    (unless buffer (user-error "No chat tab %s" number))
+    (unless buffer (user-error "No thread tab %s" number))
     (switch-to-buffer buffer)))
 
 ;;; Terminal input
@@ -1109,7 +1184,7 @@ Keep the current view on error."
   "Send TEXT to this Codex terminal, using bracketed paste for PASTE."
   (unless (and codex-sidebar-thread-id
                (eq (current-buffer) (codex-sidebar--live-buffer codex-sidebar-thread-id)))
-    (user-error "Select a running Codex chat"))
+    (user-error "Select a running Codex thread"))
   (cond
    ((derived-mode-p 'ghostel-mode)
     (if paste (ghostel-paste-string text) (ghostel-send-string text t)))
@@ -1231,12 +1306,14 @@ Leave the prompt in the composer for review."
       (define-key map (kbd (format "C-c %d" (1+ n))) #'codex-sidebar-select-tab))
     (define-key map (kbd "C-c C-v") #'codex-sidebar-attach-clipboard)
     (define-key map (kbd "C-c C-f") #'codex-sidebar-attach-file)
+    (define-key map [codex-sidebar-previous] #'codex-sidebar-previous-tab)
+    (define-key map (kbd "C-]") #'codex-sidebar-next-tab)
     (define-key map (kbd "C-c ]") #'codex-sidebar-next-tab)
     (define-key map (kbd "C-c [") #'codex-sidebar-previous-tab)
     map))
 
 (define-minor-mode codex-sidebar-terminal-mode
-  "Show open chat tabs and provide Codex-specific terminal keys."
+  "Show open thread tabs and provide Codex-specific terminal keys."
   :lighter nil
   (cond
    ((and codex-sidebar-terminal-mode (not codex-sidebar--tab-order))
@@ -1252,15 +1329,29 @@ Leave the prompt in the composer for review."
     (evil-normalize-keymaps))
   (force-mode-line-update t))
 
+(defun codex-sidebar--decode-bracket (_map)
+  "Decode a literal Ctrl-[ before Evil turns it into Escape.
+Graphical Emacs reports a physical Escape as a distinct function key.
+Keep Meta keys and terminal-frame escape sequences intact."
+  (when (and (bound-and-true-p codex-sidebar-terminal-mode)
+             (display-graphic-p)
+             (equal (vconcat (this-single-command-keys)) [27]))
+    [codex-sidebar-previous]))
+
 (with-eval-after-load 'evil
-  (evil-define-key* '(normal insert) codex-sidebar-terminal-mode-map
+  (advice-add 'evil-esc :before-until #'codex-sidebar--decode-bracket)
+  ;; Named minor-mode bindings precede terminal passthrough maps regardless
+  ;; of whether evil-ghostel was autoloaded before or after the sidebar.
+  (evil-define-minor-mode-key '(normal insert) 'codex-sidebar-terminal-mode
+    [codex-sidebar-previous] #'codex-sidebar-previous-tab
+    (kbd "C-]") #'codex-sidebar-next-tab
     (kbd "TAB") #'codex-sidebar-open
     (kbd "<tab>") #'codex-sidebar-open
     (kbd "C-y") #'codex-sidebar-scroll-line-up
     (kbd "C-e") #'codex-sidebar-scroll-line-down
     (kbd "C-u") #'codex-sidebar-scroll-up
     (kbd "C-d") #'codex-sidebar-scroll-down)
-  (evil-define-key* 'normal codex-sidebar-terminal-mode-map
+  (evil-define-minor-mode-key 'normal 'codex-sidebar-terminal-mode
     "gt" #'codex-sidebar-next-tab
     "gT" #'codex-sidebar-previous-tab))
 
@@ -1316,14 +1407,15 @@ counts as a repository, and Projectile's ignored projects are respected."
   (add-hook 'ghostel-exit-functions #'codex-sidebar--terminal-exit nil t))
 
 (defun codex-sidebar--forget-terminal ()
-  "Forget a manually killed terminal, including a pending new chat."
+  "Forget a manually killed terminal, including a pending new thread."
   (when (eq (gethash codex-sidebar-thread-id codex-sidebar--terminals)
             (current-buffer))
+    (remhash codex-sidebar-thread-id codex-sidebar--activities)
     (remhash codex-sidebar-thread-id codex-sidebar--terminals)
     (codex-sidebar--terminal-exit (current-buffer) nil)))
 
 (defun codex-sidebar--launch (thread root fresh)
-  "Display and start THREAD in ROOT, omitting resume for a FRESH chat."
+  "Display and start THREAD in ROOT, omitting resume for a FRESH thread."
   (unless (executable-find codex-sidebar-executable)
     (user-error "Cannot find %s" codex-sidebar-executable))
   (let* ((id (gethash "id" thread))
@@ -1352,6 +1444,9 @@ counts as a repository, and Projectile's ignored projects are respected."
           (puthash codex-sidebar-thread-id buffer codex-sidebar--terminals)
           (setq started t)
           (codex-sidebar-terminal-mode 1)
+          (when codex-sidebar-notify-function
+            (codex-sidebar--observe-activity)
+            (codex-sidebar--start-poll))
           (run-hooks 'codex-sidebar-terminal-hook))
       (unless started
         (when (buffer-live-p buffer) (kill-buffer buffer))
@@ -1359,14 +1454,14 @@ counts as a repository, and Projectile's ignored projects are respected."
 
 (defun codex-sidebar--open-thread (thread &optional fresh)
   "Show THREAD's live terminal, or open it with the configured backend.
-If FRESH, start a new chat."
+If FRESH, start a new thread."
   (let* ((id (codex-sidebar--get thread "id"))
          (root (codex-sidebar--thread-root thread))
          (existing (codex-sidebar--live-buffer id)))
     (if existing
         (pop-to-buffer existing '((display-buffer-use-some-window display-buffer-pop-up-window)))
       (unless (and root (file-directory-p root))
-        (user-error "Chat directory no longer exists: %s" root))
+        (user-error "Thread directory no longer exists: %s" root))
       (when-let* ((old (gethash id codex-sidebar--terminals)))
         (when (buffer-live-p old) (kill-buffer old)))
       (codex-sidebar--launch thread root fresh))
@@ -1374,7 +1469,7 @@ If FRESH, start a new chat."
     (codex-sidebar--render)))
 
 (defun codex-sidebar-new-chat (&optional root)
-  "Start a fresh CLI chat in ROOT, then adopt its app-server thread ID."
+  "Start a fresh CLI thread in ROOT, then adopt its app-server thread ID."
   (interactive)
   (setq root (or root codex-sidebar--selected))
   (unless (and root (file-directory-p root)) (user-error "Select an existing project first"))
@@ -1382,7 +1477,7 @@ If FRESH, start a new chat."
   (when (member root codex-sidebar--starting) (user-error "Codex is still starting for this project"))
   (push root codex-sidebar--starting)
   (codex-sidebar--request
-   ;; Ensure our subscription is initialized before the CLI announces its chat.
+   ;; Ensure our subscription is initialized before the CLI announces its thread.
    "thread/loaded/list" (make-hash-table :test #'equal)
    (lambda (_result)
      (let ((thread (make-hash-table :test #'equal)))
@@ -1404,7 +1499,7 @@ If FRESH, start a new chat."
      (codex-sidebar--error error-text))))
 
 (defun codex-sidebar--read-chat (show-ids)
-  "Offer chat titles and directories in history order, with IDs if SHOW-IDS."
+  "Offer thread titles and directories in history order, with IDs if SHOW-IDS."
   (let* ((counts (make-hash-table :test #'equal))
          (codex-sidebar--directory-cache (make-hash-table :test #'equal))
          (candidates
@@ -1422,21 +1517,21 @@ If FRESH, start a new chat."
       (when (or show-ids (> (gethash (car pair) counts) 1))
         (setcar pair (concat (car pair) "  " (gethash "id" (cdr pair))))))
     (if (null candidates)
-        (message "No saved Codex chats")
-      (let ((choice (completing-read "Codex chat: " candidates nil t)))
+        (message "No saved Codex threads")
+      (let ((choice (completing-read "Codex thread: " candidates nil t)))
         (when-let* ((thread (cdr (assoc choice candidates))))
           (codex-sidebar--open-thread thread))))))
 
 ;;;###autoload
 (defun codex-sidebar-search (&optional show-ids)
-  "Find a chat by title or project, even before opening the sidebar.
-With prefix SHOW-IDS, include full IDs for all chats, not just duplicates."
+  "Find a thread by title or project, even before opening the sidebar.
+With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
   (interactive "P")
   (if codex-sidebar--threads
       (codex-sidebar--read-chat show-ids)
     (let ((window (selected-window))
           (buffer (window-buffer)))
-      (message "Loading Codex chats…")
+      (message "Loading Codex threads…")
       (codex-sidebar-refresh
        (lambda ()
          ;; Don't enter the minibuffer in a process filter or steal focus
@@ -1449,22 +1544,22 @@ With prefix SHOW-IDS, include full IDs for all chats, not just duplicates."
                           (codex-sidebar--read-chat show-ids)))))))))
 
 (defun codex-sidebar-rename-chat ()
-  "Rename the saved chat on the current line."
+  "Rename the saved thread on the current line."
   (interactive)
   (let* ((thread (plist-get (codex-sidebar--entry) :thread))
          (id (codex-sidebar--get thread "id")))
-    (unless id (user-error "Choose a chat"))
-    (let ((name (read-string "Chat title: " (codex-sidebar--title thread))))
+    (unless id (user-error "Choose a thread"))
+    (let ((name (read-string "Thread title: " (codex-sidebar--title thread))))
       (when (string-empty-p (string-trim name)) (user-error "Title cannot be empty"))
       (codex-sidebar--request "thread/name/set" `((threadId . ,id) (name . ,name))
                              (lambda (_result) (puthash "name" name thread) (codex-sidebar--render))))))
 
 (defun codex-sidebar-archive-chat ()
-  "Archive the chat on the current line, asking first."
+  "Archive the thread on the current line, asking first."
   (interactive)
   (let* ((thread (plist-get (codex-sidebar--entry) :thread)) (id (codex-sidebar--get thread "id")))
-    (unless id (user-error "Choose a chat"))
-    (when (codex-sidebar--live-buffer id) (user-error "Close this chat's terminal before archiving"))
+    (unless id (user-error "Choose a thread"))
+    (when (codex-sidebar--live-buffer id) (user-error "Close this thread's terminal before archiving"))
     (when (yes-or-no-p (format "Archive %s? " (codex-sidebar--title thread)))
       (if (cl-find id codex-sidebar--drafts :key (lambda (draft) (gethash "id" draft)) :test #'equal)
           (progn
@@ -1477,6 +1572,8 @@ With prefix SHOW-IDS, include full IDs for all chats, not just duplicates."
 (defvar codex-sidebar-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map special-mode-map)
+    (define-key map [backtab] #'codex-sidebar-return-to-panel)
+    (define-key map [S-tab] #'codex-sidebar-return-to-panel)
     (define-key map (kbd "RET") #'codex-sidebar-activate)
     (define-key map (kbd "TAB") #'codex-sidebar-toggle-project)
     (define-key map (kbd "n") #'codex-sidebar-compose)
@@ -1491,7 +1588,7 @@ With prefix SHOW-IDS, include full IDs for all chats, not just duplicates."
     map))
 
 (define-derived-mode codex-sidebar-mode special-mode "Codex"
-  "Navigate pinned and recent chats and browse Codex projects."
+  "Navigate pinned and recent threads and browse Codex projects."
   (setq-local truncate-lines t cursor-type 'box))
 
 ;; Give Evil a local prefix map for g.  Overriding the whole special-mode
@@ -1507,6 +1604,8 @@ With prefix SHOW-IDS, include full IDs for all chats, not just duplicates."
     "G" #'codex-sidebar-last-entry
     "gr" #'codex-sidebar-refresh
     "q" #'quit-window
+    [backtab] #'codex-sidebar-return-to-panel
+    [S-tab] #'codex-sidebar-return-to-panel
     (kbd "RET") #'codex-sidebar-activate
     (kbd "TAB") #'codex-sidebar-toggle-project
     (kbd "<tab>") #'codex-sidebar-toggle-project
