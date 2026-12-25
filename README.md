@@ -168,7 +168,13 @@ command. Press `C-c ↓` to return directly to the live prompt.
 These keys apply only in Codex terminals. They scroll the full-screen
 CLI's own transcript or, with `--no-alt-screen`, Emacs history.
 
-### Copying from a response with Evil
+### Copying from a response
+
+Drag with the left mouse button in a Codex terminal or the Org reader.
+Releasing the button copies the selected text to the Emacs kill ring
+and, with clipboard integration enabled, the system clipboard. A plain
+click or empty drag leaves the clipboard alone. Keyboard selections
+still use Evil's `y`.
 
 Press `C-c r` from the composer, or `gr` in normal state. To choose an earlier
 message, press `⌘↑` until it is highlighted and then `Esc`. The cursor lands

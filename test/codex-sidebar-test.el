@@ -1870,6 +1870,76 @@
         (delete-process process)
         (kill-buffer target)))))
 
+(defun codex-sidebar-test--drag (beg end)
+  "Dispatch a drag release across BEG and END in the selected window."
+  (let* ((win (selected-window))
+         (this-command (key-binding [drag-mouse-1]))
+         (last-command-event
+          (list 'drag-mouse-1 (list win beg '(10 . 10) 10)
+                (list win end '(80 . 20) 50))))
+    (funcall this-command last-command-event)))
+
+(ert-deftest codex-sidebar-mouse-copies-nonempty-selections-in-terminal-and-reader ()
+  (codex-sidebar-test--with-replies
+    (let* ((default (default-value 'mouse-drag-copy-region))
+           (clipboard nil)
+           (interprogram-cut-function (lambda (text &rest _) (push text clipboard))))
+      (should (eq mouse-drag-copy-region 'non-empty))
+      (execute-kbd-macro (kbd "M-<up> <escape>"))
+      (should (derived-mode-p 'org-mode))
+      (codex-sidebar-test--drag (point-min) (+ 6 (point-min)))
+      (should (equal clipboard '("Latest")))
+      (codex-sidebar-test--drag 4 4)
+      (should (equal clipboard '("Latest")))
+      (deactivate-mark)
+      (execute-kbd-macro "i")
+      (should (eq (current-buffer) buffer))
+      (let* ((beg (save-excursion (goto-char (point-min)) (search-forward "• Latest") (line-beginning-position)))
+             (end (save-excursion (goto-char beg) (search-forward "indented"))))
+        (codex-sidebar-test--drag end beg)
+        (should (equal (car kill-ring) "Latest answer\n  indented"))
+        (should (equal clipboard '("Latest answer\n  indented" "Latest"))))
+      (should (eq (default-value 'mouse-drag-copy-region) default))
+      (codex-sidebar-test--await-input data ""))))
+
+(ert-deftest codex-sidebar-mouse-evil-drag-stops-at-the-same-character-in-both-views ()
+  (codex-sidebar-test--with-replies
+    (execute-kbd-macro (kbd "<escape>"))
+    (dolist (view '(terminal reader))
+      (when (eq view 'reader)
+        (evil-normal-state)
+        (execute-kbd-macro (kbd "M-<up> <escape>")))
+      (let* ((beg (save-excursion (goto-char (point-min)) (search-forward "Latest") (- (point) 6)))
+             (start (list (selected-window) beg '(10 . 10) 10))
+             (end (list (selected-window) (+ beg 6) '(80 . 10) 50))
+             (last-command-event (list 'down-mouse-1 start))
+             (unread-command-events (list (list 'mouse-movement end) (list 'drag-mouse-1 start end)))
+             clipboard
+             (interprogram-cut-function (lambda (text &rest _) (push text clipboard))))
+        (funcall (key-binding [down-mouse-1]) last-command-event)
+        ;; Evil can either consume the release or hand it back to Emacs.
+        (when unread-command-events
+          (setq last-command-event (pop unread-command-events))
+          (funcall (key-binding [drag-mouse-1]) last-command-event))
+        (should (equal clipboard '("Latest")))))))
+
+(ert-deftest codex-sidebar-mouse-copies-even-when-the-terminal-tracks-the-drag ()
+  (codex-sidebar-test--with-replies
+    (ghostel-write-output "\e[?1000h\e[?1006h" t)
+    (let* ((beg (save-excursion (goto-char (point-min)) (search-forward "• Latest") (line-beginning-position)))
+           (end (+ beg (length "• Latest")))
+           (press (list 'down-mouse-1 (list (selected-window) beg '(10 . 10) 10)))
+           (clipboard nil)
+           (interprogram-cut-function (lambda (text &rest _) (push text clipboard))))
+      (funcall (key-binding [down-mouse-1]) press)
+      (should-not clipboard)
+      (should (bound-and-true-p ghostel--mouse-drag-button))
+      (codex-sidebar-test--drag beg end)
+      (should-not (bound-and-true-p ghostel--mouse-drag-button))
+      (should (equal clipboard '("Latest")))
+      (should (equal (car kill-ring) "Latest"))
+      (should (string-match-p "unsent draft" (buffer-string))))))
+
 (ert-deftest codex-sidebar-reader-opens-every-highlight-even-without-history ()
   (codex-sidebar-test--with-replies
     ;; The second jump starts in normal state, from the first reader.

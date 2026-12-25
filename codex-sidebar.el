@@ -49,6 +49,7 @@
 (declare-function ghostel-paste-string "ghostel" (string))
 (declare-function ghostel-alt-screen-p "ghostel" ())
 (declare-function ghostel-copy-mode "ghostel" (&optional sticky))
+(declare-function ghostel-mouse-drag-or-set-region "ghostel" (event))
 (declare-function ghostel-readonly-exit "ghostel" ())
 (declare-function vterm-send-string "vterm" (string &optional paste-p))
 (defvar ghostel-kill-buffer-on-exit)
@@ -2205,6 +2206,7 @@ Leave plain replies alone so their indentation and blank lines survive."
   (require 'org)
   (let ((org-inhibit-startup t)) (org-mode))
   (setq-local buffer-read-only t
+              mouse-drag-copy-region 'non-empty
               org-hide-emphasis-markers t
               org-use-sub-superscripts nil
               org-src-fontify-natively nil
@@ -2516,10 +2518,20 @@ Freeze only the displayed terminal.  The underlying turn keeps running."
           (save-excursion (forward-line 1) (re-search-forward "^›\\(?:[ \t]\\|$\\)" nil t))
           (point)))))
 
+(defun codex-sidebar--mouse-drag (event)
+  "Finish a mouse drag and copy the selected text locally.
+When Codex tracks mouse events, Ghostel sends the button release to
+the CLI instead of selecting text.  Complete that gesture, then let
+Emacs handle the region without enabling terminal clipboard writes."
+  (interactive "e")
+  (when (bound-and-true-p ghostel--mouse-drag-button)
+    (ghostel-mouse-drag-or-set-region event))
+  (mouse-set-region event))
+
 (defun codex-sidebar--copy-text (original beg end delete)
   "Strip the two-column Codex gutter from complete rows copied via ORIGINAL.
 Leave a partial first row alone and retain indentation inside the gutter."
-  (if (or delete (not (codex-sidebar--copying-p)))
+  (if (or delete (not (or (codex-sidebar--copying-p) (mouse-event-p last-command-event))))
       (funcall original beg end delete)
     (let ((whole (save-excursion (goto-char (min beg end)) (bolp)))
           (text (substring-no-properties (funcall original beg end delete))))
@@ -2853,6 +2865,7 @@ Leave the prompt in the composer for review."
 
 (defvar codex-sidebar-terminal-mode-map
   (let ((map (make-sparse-keymap)))
+    (define-key map [remap ghostel-mouse-drag-or-set-region] #'codex-sidebar--mouse-drag)
     (define-key map (kbd "M-k") #'codex-sidebar-search)
     (define-key map (kbd "TAB") #'codex-sidebar-send-tab)
     (define-key map [backtab] #'codex-sidebar-open)
@@ -2888,11 +2901,13 @@ Leave the prompt in the composer for review."
   (codex-sidebar--terminal-usage codex-sidebar-terminal-mode)
   (if codex-sidebar-terminal-mode
       (progn
+        (setq-local mouse-drag-copy-region 'non-empty)
         (add-hook 'pre-command-hook #'codex-sidebar--before-visual -10 t)
         (add-hook 'evil-insert-state-entry-hook #'codex-sidebar--end-reading 10 t)
         (add-function :around (local 'filter-buffer-substring-function) #'codex-sidebar--copy-text)
         (add-hook 'window-buffer-change-functions #'codex-sidebar--remember-tab nil t)
         (add-hook 'window-selection-change-functions #'codex-sidebar--remember-tab nil t))
+    (kill-local-variable 'mouse-drag-copy-region)
     (remove-hook 'pre-command-hook #'codex-sidebar--before-visual t)
     (remove-hook 'evil-insert-state-entry-hook #'codex-sidebar--end-reading t)
     (remove-function (local 'filter-buffer-substring-function) #'codex-sidebar--copy-text)
@@ -2946,6 +2961,9 @@ Keep Meta keys and terminal-frame escape sequences intact."
       (kbd key) (codex-sidebar--reader-navigation
                  (lookup-key codex-sidebar-terminal-mode-map (kbd key)))))
   (evil-define-minor-mode-key '(normal visual) 'codex-sidebar--reader-source
+    ;; Use the same end position as the terminal, without Evil's extra
+    ;; inclusive character at the end of a mouse selection.
+    [drag-mouse-1] #'codex-sidebar--mouse-drag
     (kbd "M-k") #'codex-sidebar-search
     (kbd "C-d") #'evil-scroll-down (kbd "C-u") #'evil-scroll-up
     (kbd "C-f") #'evil-scroll-page-down (kbd "C-b") #'evil-scroll-page-up)
