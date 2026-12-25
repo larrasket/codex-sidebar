@@ -776,36 +776,111 @@ end run"
           ((zerop (% minutes 60)) (format "%dh" (/ minutes 60)))
           (t (format "%dm" minutes)))))
 
+(defun codex-sidebar--usage-countdown (seconds)
+  "Show up to two units of positive SECONDS until reset."
+  (let* ((minutes (floor seconds 60))
+         (hours (/ minutes 60))
+         (days (/ hours 24)))
+    (cond ((> days 0) (concat (format "%dd" days)
+                              (unless (zerop (% hours 24)) (format " %dh" (% hours 24)))))
+          ((> hours 0) (concat (format "%dh" hours)
+                               (unless (zerop (% minutes 60)) (format " %dm" (% minutes 60)))))
+          ((> minutes 0) (format "%dm" minutes))
+          (t "<1m"))))
+
+(defun codex-sidebar--usage-ideal (window now)
+  "Return the percentage an even pace would have used by NOW, if known."
+  (let ((reset (gethash "resetsAt" window))
+        (minutes (gethash "windowDurationMins" window)))
+    (when (and reset (integerp minutes) (> minutes 0)
+               (<= (- reset now) (* 60 minutes)))
+      (* 100.0 (- 1 (/ (- reset now) (* 60.0 minutes)))))))
+
+(defun codex-sidebar--usage-gap (gap)
+  "Describe the rounded percentage point GAP from an even pace."
+  (cond ((> gap 0) (propertize (format "%dpp over" gap) 'face 'warning))
+        ((< gap 0) (propertize (format "%dpp under" (- gap)) 'face 'success))
+        (t "on pace")))
+
+(defun codex-sidebar--usage-today (window now left)
+  "Compare today's target with the actual budget LEFT in WINDOW at NOW."
+  ;; Count the time to local midnight, including daylight saving changes.
+  (pcase-let* ((`(,_ ,_ ,_ ,day ,month ,year . ,_) (decode-time now))
+               (midnight (float-time (encode-time 0 0 0 (1+ day) month year)))
+               (reset (gethash "resetsAt" window)))
+    (when (< midnight reset)
+      (let* ((target (codex-sidebar--usage-ideal window midnight))
+             (gap (- (gethash "usedPercent" window) target))
+             (remaining (- reset now))
+             (today (* left (/ (- midnight now) remaining))))
+        (concat
+         (format "  %.1f%% by midnight (%s)" target
+                 (if (< (abs gap) 0.05) "on target"
+                   (format "%.1f percentage points %s"
+                           (abs gap) (if (> gap 0) "over" "under"))))
+         "\nSpread the rest evenly  "
+         (when (> remaining 86400)
+           (format "%.1f%% per day, " (/ (* left 86400.0) remaining)))
+         (format "%.1f%% more today" today))))))
+
+(defun codex-sidebar--usage-details (window now ideal)
+  "Explain local WINDOW usage, its IDEAL pace and today's target at NOW."
+  (let* ((used (gethash "usedPercent" window))
+         (left (max 0 (- 100 used)))
+         (reset (gethash "resetsAt" window)))
+    (concat
+     (format "%s  %d%% used  %d%% left  %s"
+             (codex-sidebar--usage-label window) used left
+             (if reset (concat "Resets in " (codex-sidebar--usage-countdown (- reset now)))
+               "Reset unknown"))
+     (when ideal
+       (concat (format "\nEven pace  %.1f%% now" ideal)
+               (codex-sidebar--usage-today window now left))))))
+
+(defun codex-sidebar--usage-summary (window goal countdown many compact)
+  "Format WINDOW with optional GOAL and COUNTDOWN for the mode line.
+MANY includes a duration label.  COMPACT shortens the sidebar display."
+  (let* ((used (gethash "usedPercent" window))
+         (space (if (or compact many) " " "  ")))
+    (concat
+     (when (or many (not countdown)) (concat (codex-sidebar--usage-label window) " "))
+     (format "%d%%" used) (unless many " used")
+     (when goal
+       (concat (if (and many compact) (format "/%d%%" goal)
+                 (concat space (format "%d%% ideal" goal)))
+               space (codex-sidebar--usage-gap (- used goal))))
+     (when countdown
+       (if many (concat " ↻" countdown)
+         (concat space countdown (unless compact " left")))))))
+
 (defun codex-sidebar--usage-text (windows now &optional compact)
-  "Show usage and the earliest future reset in local time.
-Past windows are omitted until Codex reports fresh percentages."
-  (let (labels details next next-label)
+  "Show local usage against an even pace and count down to the next reset.
+With two active WINDOWS, show pace for the longer window and mark the
+earliest reset.  Omit expired data at NOW.  COMPACT fits the sidebar."
+  (let (active next paced)
     (dolist (window windows)
       (let ((reset (codex-sidebar--get window "resetsAt"))
             (used (codex-sidebar--get window "usedPercent")))
         (when (and (integerp used) (or (null reset) (and (integerp reset) (> reset now))))
-          (let ((label (codex-sidebar--usage-label window)))
-            (push (format "%s %d%%" label used) labels)
-            (push (concat (format "%s · %d%% used · %d%% left" label used (max 0 (- 100 used)))
-                          (if reset (format-time-string " · resets %a %d %b %H:%M %Z" reset)
-                            " · reset unknown"))
-                  details)
-            (when (and reset (or (null next) (< reset next)))
-              (setq next reset next-label label))))))
-    (when labels
-      (let* ((many (cdr labels))
-             (short (and compact many))
-             (date (when next
-                     (format-time-string
-                      (if (equal (format-time-string "%F" now) (format-time-string "%F" next))
-                          "%H:%M" "%d %b %H:%M")
-                      next))))
-        (propertize
-         (concat (string-join (nreverse labels) (if short " " " · ")) " used"
-                 (when date (concat (if short " ↻ " " · ")
-                                    (when many (concat next-label " "))
-                                    (unless short "resets ") date)))
-         'help-echo (concat "Local Codex usage\n" (string-join (nreverse details) "\n")))))))
+          (push window active)
+          (when (and reset (or (null next) (< reset (gethash "resetsAt" next))))
+            (setq next window))
+          (when (and (codex-sidebar--usage-ideal window now)
+                     (or (null paced) (> (gethash "windowDurationMins" window)
+                                         (gethash "windowDurationMins" paced))))
+            (setq paced window)))))
+    (when active
+      (let ((many (cdr active)) (space (if compact " " "  ")) labels details)
+        (dolist (window active)
+          (let* ((ideal (codex-sidebar--usage-ideal window now))
+                 (goal (and (eq window paced) (round ideal)))
+                 (countdown (when (eq window next)
+                              (codex-sidebar--usage-countdown (- (gethash "resetsAt" window) now)))))
+            (push (codex-sidebar--usage-details window now ideal) details)
+            (push (codex-sidebar--usage-summary window goal countdown many compact) labels)))
+        (propertize (string-join labels space)
+                    'help-echo (concat "Local Codex usage (pp = percentage points)\n"
+                                       (string-join details "\n\n")))))))
 
 (defun codex-sidebar--store-usage (process limits &optional partial)
   "Cache only the two local usage windows, merging sparse PARTIAL updates."
@@ -856,7 +931,10 @@ FORCE bypasses the cache.  Never connect or send a thread ID for this read."
          (usage (and live (codex-sidebar--usage-text
                            (process-get process 'codex-usage) (float-time)
                            (derived-mode-p 'codex-sidebar-mode)))))
-    (concat " " (cond (usage (string-replace "%" "%%" usage))
+    (concat " " (cond (usage
+                       ;; Escaping literal percents otherwise leaves gaps in the tooltip.
+                       (propertize (string-replace "%" "%%" usage)
+                                   'help-echo (get-text-property 0 'help-echo usage)))
                       ((not live) "Usage offline")
                       ((process-get process 'codex-usage-pending) "Usage…")
                       (t "Usage unavailable"))

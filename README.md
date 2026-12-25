@@ -252,14 +252,27 @@ The sidebar responds to status notifications and checks for activity in
 other clients every five seconds while visible. Refresh manually with `gr`
 in Evil or `g` in plain Emacs. The default history limit is 500 threads.
 
-## Local usage and reset time
+## Local usage and pace
 
-The sidebar and thread mode lines show the percentage of your **local**
-Codex allowance used and the next reset in Emacs's local time. For example,
-`7d 25% used · resets 12 Jun 09:00` means 75% remains in the seven-day
-window. Hover over the segment for the remaining percentage and full reset
-time for each window. When several windows apply, the earliest reset is
-shown first. The compact sidebar uses ↻ for that reset.
+The sidebar and thread mode lines show how your **local** Codex usage
+compares with spreading 100% evenly across the current allowance window.
+
+```text
+60% used  50% ideal  10pp over  3d 12h left
+```
+
+Here, half of a seven-day window has elapsed. Usage is 10 percentage
+points above the ideal for this moment. The mode line rounds to whole
+percentages and shows `over`, `under` or `on pace`. With less than a day
+left, the countdown switches to hours and minutes.
+
+Hover for the cumulative target by local midnight and the amount you
+could use **from now** if you spread the remaining allowance evenly.
+For example, with 40% left over 3½ days, that works out to about 11.4%
+of the full allowance per day, or 5.7% more today if it's noon.
+When two windows apply, the mode line compares the longer window with
+its ideal and marks the next reset with ↻. Hover for both windows.
+If Codex omits the duration or reset, the mode line skips the estimate.
 
 The sidebar reads `account/rateLimits/read` from the local Codex server and
 listens for usage changes. It checks again every five minutes or at the next
