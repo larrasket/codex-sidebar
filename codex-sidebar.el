@@ -1589,7 +1589,7 @@ Keep the current view on error."
       (insert "\n")
       (when (codex-sidebar--section 'remote "Remote" (length codex-sidebar-remotes))
         (mapc #'codex-sidebar--remote-rows codex-sidebar-remotes)))
-    (insert "\n" (propertize "  TAB fold  S-TAB switch  n new  P project\n" 'face 'shadow))
+    (insert "\n" (propertize "  TAB fold  Caps switch  n new  P project\n" 'face 'shadow))
     (insert (propertize "  p pin  e edit  d archive  u undo  " 'face 'shadow))
     (insert-text-button "? help" 'follow-link t 'action (lambda (_) (codex-sidebar-help)))
     (insert "\n")))
@@ -1759,7 +1759,10 @@ Keep the current view on error."
 (defun codex-sidebar-open ()
   "Focus the Codex sidebar, returning to the originating thread when possible."
   (interactive)
-  (let ((thread-id codex-sidebar-thread-id))
+  (let* ((source (bound-and-true-p codex-sidebar--reader-source))
+         (thread-id (or codex-sidebar-thread-id
+                        (and source (buffer-live-p source)
+                             (buffer-local-value 'codex-sidebar-thread-id source)))))
     (codex-sidebar--load-state)
     (codex-sidebar--show)
     (codex-sidebar--start-poll)
@@ -1891,6 +1894,55 @@ Keep the current view on error."
     (when (memq kind '(section project remote))
       (unless (eq kind 'remote) (codex-sidebar--save-state))
       (codex-sidebar--render))))
+
+;;; Optional macOS Caps Lock shortcut
+
+(defcustom codex-sidebar-caps-lock-program "codex-sidebar-caps-lock"
+  "Path to the optional focus helper built from macos/CapsLock.m."
+  :type 'file)
+
+(defvar codex-sidebar--caps-process nil)
+
+(defun codex-sidebar--sync-caps-lock (&rest _)
+  "Tell the helper when the focused window enters or leaves Codex."
+  (when (process-live-p codex-sidebar--caps-process)
+    (let ((active
+           (cl-some (lambda (frame)
+                      (and (eq t (frame-focus-state frame))
+                           (with-current-buffer (window-buffer (frame-selected-window frame))
+                             (or (derived-mode-p 'codex-sidebar-mode)
+                                 (bound-and-true-p codex-sidebar-terminal-mode)
+                                 (and (bound-and-true-p codex-sidebar--reader-source) t)))))
+                    (frame-list))))
+      (unless (eq active (process-get codex-sidebar--caps-process 'active))
+        (process-send-string codex-sidebar--caps-process (if active "1" "0"))
+        (process-put codex-sidebar--caps-process 'active active)))))
+
+;;;###autoload
+(define-minor-mode codex-sidebar-caps-lock-mode
+  "Temporarily map Caps Lock to F18 while a Codex panel has focus on macOS.
+The helper restores the key on focus loss, mode disable or editor exit."
+  :global t :group 'codex-sidebar
+  (if codex-sidebar-caps-lock-mode
+      (let ((default-directory (expand-file-name "~/")))
+        (unless (and (eq system-type 'darwin) (executable-find codex-sidebar-caps-lock-program))
+          (setq codex-sidebar-caps-lock-mode nil)
+          (user-error "Install the Codex sidebar Caps Lock helper for macOS first"))
+        (unless (process-live-p codex-sidebar--caps-process)
+          (setq codex-sidebar--caps-process
+                (make-process :name "codex-sidebar-caps-lock" :noquery t :connection-type 'pipe
+                              :command (list codex-sidebar-caps-lock-program)
+                              :filter (lambda (_process text) (message "%s" (string-trim text))))))
+        (add-hook 'window-selection-change-functions #'codex-sidebar--sync-caps-lock)
+        (add-hook 'window-buffer-change-functions #'codex-sidebar--sync-caps-lock)
+        (add-function :after after-focus-change-function #'codex-sidebar--sync-caps-lock)
+        (codex-sidebar--sync-caps-lock))
+    (remove-hook 'window-selection-change-functions #'codex-sidebar--sync-caps-lock)
+    (remove-hook 'window-buffer-change-functions #'codex-sidebar--sync-caps-lock)
+    (remove-function after-focus-change-function #'codex-sidebar--sync-caps-lock)
+    (when (process-live-p codex-sidebar--caps-process)
+      (process-send-eof codex-sidebar--caps-process))
+    (setq codex-sidebar--caps-process nil)))
 
 ;;; Thread tabs
 
@@ -2863,14 +2915,21 @@ Leave the prompt in the composer for review."
   (interactive)
   (codex-sidebar--terminal-input "\t"))
 
+(defun codex-sidebar-send-backtab ()
+  "Forward Shift-Tab to Codex, including its queued question picker."
+  (interactive)
+  (codex-sidebar--end-reading)
+  (codex-sidebar--terminal-input "\e[Z"))
+
 (defvar codex-sidebar-terminal-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map [remap ghostel-mouse-drag-or-set-region] #'codex-sidebar--mouse-drag)
     (define-key map (kbd "M-k") #'codex-sidebar-search)
     (define-key map (kbd "TAB") #'codex-sidebar-send-tab)
-    (define-key map [backtab] #'codex-sidebar-open)
+    (define-key map [backtab] #'codex-sidebar-send-backtab)
     (define-key map (kbd "<tab>") #'codex-sidebar-send-tab)
-    (define-key map [S-tab] #'codex-sidebar-open)
+    (define-key map [S-tab] #'codex-sidebar-send-backtab)
+    (define-key map [f18] #'codex-sidebar-open)
     (define-key map (kbd "C-c TAB") #'codex-sidebar-send-tab)
     (define-key map (kbd "C-c <tab>") #'codex-sidebar-send-tab)
     (dotimes (n 9)
@@ -2954,13 +3013,14 @@ Keep Meta keys and terminal-frame escape sequences intact."
     "gt" (codex-sidebar--reader-navigation #'codex-sidebar-next-tab)
     "gT" (codex-sidebar--reader-navigation #'codex-sidebar-previous-tab)
     (kbd "<escape>") #'codex-sidebar-response-quit)
-  (dolist (key '("M-<up>" "M-<down>" "C-c <up>" "C-c <down>" "<backtab>" "<S-tab>"
+  (dolist (key '("M-<up>" "M-<down>" "C-c <up>" "C-c <down>"
                  "C-<tab>" "M-[" "M-]" "<codex-sidebar-previous>" "C-]" "C-c w"
                  "C-c <left>" "C-c <right>" "C-c !" "C-c [" "C-c ]"))
     (evil-define-minor-mode-key 'normal 'codex-sidebar--reader-source
       (kbd key) (codex-sidebar--reader-navigation
                  (lookup-key codex-sidebar-terminal-mode-map (kbd key)))))
   (evil-define-minor-mode-key '(normal visual) 'codex-sidebar--reader-source
+    [f18] #'codex-sidebar-open
     ;; Use the same end position as the terminal, without Evil's extra
     ;; inclusive character at the end of a mouse selection.
     [drag-mouse-1] #'codex-sidebar--mouse-drag
@@ -2970,6 +3030,7 @@ Keep Meta keys and terminal-frame escape sequences intact."
   ;; Named minor-mode bindings precede terminal passthrough maps regardless
   ;; of whether evil-ghostel was autoloaded before or after the sidebar.
   (evil-define-minor-mode-key '(normal insert visual) 'codex-sidebar-terminal-mode
+    [f18] #'codex-sidebar-open
     (kbd "M-k") #'codex-sidebar-search)
   (evil-define-minor-mode-key '(normal insert) 'codex-sidebar-terminal-mode
     (kbd "M-<up>") #'codex-sidebar-previous-message
@@ -2987,9 +3048,9 @@ Keep Meta keys and terminal-frame escape sequences intact."
     (kbd "M-]") #'codex-sidebar-next-tab
     (kbd "C-]") #'codex-sidebar-next-tab
     (kbd "TAB") #'codex-sidebar-send-tab
-    [backtab] #'codex-sidebar-open
+    [backtab] #'codex-sidebar-send-backtab
     (kbd "<tab>") #'codex-sidebar-send-tab
-    [S-tab] #'codex-sidebar-open
+    [S-tab] #'codex-sidebar-send-backtab
     (kbd "C-y") (codex-sidebar--live-key #'codex-sidebar-scroll-line-up)
     (kbd "C-e") (codex-sidebar--live-key #'codex-sidebar-scroll-line-down)
     (kbd "C-u") (codex-sidebar--live-key #'codex-sidebar-scroll-up)
@@ -3423,7 +3484,8 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
   (with-help-window "*Codex sidebar keys*"
     (princ "Thread navigation\n\n")
     (princ "M-k         Find a conversation by title, project or SSH host\n")
-    (princ "Shift-Tab   Switch between the sidebar and the originating panel\n")
+    (princ "Caps / F18  Switch between the sidebar and the originating panel\n")
+    (princ "Shift-Tab   Send Shift-Tab to Codex to answer queued questions\n")
     (princ "M-[ / M-]   Previous / next tab (also C-[ / C-])\n")
     (princ "M-↑ / M-↓   Previous / next message, then scroll with j and k\n")
     (princ "C-c r / gr   Read response (also Esc after a message jump)\n")
@@ -3451,8 +3513,7 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map special-mode-map)
     (define-key map (kbd "M-k") #'codex-sidebar-search)
-    (define-key map [backtab] #'codex-sidebar-return-to-panel)
-    (define-key map [S-tab] #'codex-sidebar-return-to-panel)
+    (define-key map [f18] #'codex-sidebar-return-to-panel)
     (define-key map (kbd "RET") #'codex-sidebar-activate)
     (define-key map (kbd "TAB") #'codex-sidebar-toggle-project)
     (define-key map (kbd "n") #'codex-sidebar-compose)
@@ -3493,8 +3554,7 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     "G" #'codex-sidebar-last-entry
     "gr" #'codex-sidebar-refresh
     "q" #'quit-window
-    [backtab] #'codex-sidebar-return-to-panel
-    [S-tab] #'codex-sidebar-return-to-panel
+    [f18] #'codex-sidebar-return-to-panel
     (kbd "RET") #'codex-sidebar-activate
     (kbd "TAB") #'codex-sidebar-toggle-project
     (kbd "<tab>") #'codex-sidebar-toggle-project

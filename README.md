@@ -121,7 +121,8 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 | Keys in a thread | Action |
 |---|---|
 | `M-k` | Find and open a conversation in this panel |
-| `Shift-Tab` | Focus the sidebar on this thread, revealing it if needed |
+| `Shift-Tab` | Send Shift-Tab to Codex, including to answer queued questions |
+| `F18` or mapped `Caps Lock` | Focus the sidebar on this thread, revealing it if needed |
 | `Tab` or `C-c Tab` | Forward Tab to the Codex CLI for completion |
 | `C-[` / `C-]` or `M-[` / `M-]` | Previous / next thread in tab order, in Evil normal or insert state |
 | `C-c ←` / `C-c →` or click ← / → | Back / forward through visited tabs |
@@ -167,6 +168,33 @@ command. Press `C-c ↓` to return directly to the live prompt.
 
 These keys apply only in Codex terminals. They scroll the full-screen
 CLI's own transcript or, with `--no-alt-screen`, Emacs history.
+
+### Caps Lock on macOS
+
+`F18` switches between the current terminal or Org reader and the sidebar.
+The reader keeps its position. Shift-Tab retains its usual Org behavior there.
+
+If you already use a keyboard remapper, map Caps Lock to F18 for Emacs.
+Otherwise, the optional helper below uses Apple's
+[keyboard remapping API](https://developer.apple.com/library/archive/technotes/tn2450/).
+Build it with the Xcode command line tools from the checkout.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+xcrun clang -fobjc-arc -O2 -framework AppKit -framework IOKit \
+  macos/CapsLock.m -o "$HOME/.local/bin/codex-sidebar-caps-lock"
+```
+
+```elisp
+(setq codex-sidebar-caps-lock-program
+      (expand-file-name "~/.local/bin/codex-sidebar-caps-lock"))
+(codex-sidebar-caps-lock-mode 1)
+```
+
+The helper temporarily adds a keyboard mapping while a Codex panel has
+focus. It leaves existing Caps Lock mappings alone and restores the key
+when focus leaves Codex or the editor exits. It receives only the focus
+state from Emacs. Use `M-x codex-sidebar-caps-lock-mode` to disable it.
 
 ### Copying from a response
 
@@ -275,7 +303,7 @@ the sidebar and leave your leader keys available.
 |---|---|
 | Enter / click | Open a thread, toggle a group or activate the selected action |
 | TAB | Fold or expand a section or project |
-| Shift-Tab | Return to the originating panel without closing the sidebar |
+| F18 or mapped Caps Lock | Return to the originating panel without closing the sidebar |
 | Ctrl+Tab | Open the oldest unread thread, including folded groups |
 | n | Start in the highlighted project, or choose one from elsewhere |
 | P | Choose a project or open a local folder |
