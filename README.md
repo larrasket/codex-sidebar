@@ -1,10 +1,10 @@
 # codex-sidebar
 
-A project and recent-chat sidebar for Codex CLI conversations in Emacs with Ghostel or vterm.
-The sidebar shows Pinned, Recents and Projects. It uses the Codex app’s
+A project and thread sidebar for Codex CLI conversations in Emacs with Ghostel or vterm.
+The sidebar shows Pinned, Recents, Projects and optional SSH hosts. It uses the Codex app’s
 project names and order when the local server supplies them.
 
-Thread history stays in Codex's local store. A background client connects to Codex's
+Thread history stays on the machine running Codex. A background client connects to Codex's
 shared app-server daemon over its local WebSocket proxy. It reads metadata and
 tracks threads started by a normal `codex` terminal. Saved threads reopen with
 `codex resume` in the selected terminal. No separate inference client, copied
@@ -18,7 +18,9 @@ transcripts, SQLite scraping, or API key is needed beyond normal Codex CLI login
   loads the selected backend only when it needs to start a terminal.
 - Codex CLI on Emacs's `exec-path`, signed in using your normal setup.
 - The app-server methods `thread/list`, `thread/loaded/list`, `thread/name/set`, and
-  `thread/archive`. The optional experimental `project/list` API provides the
+  `thread/archive`. Undo uses `thread/unarchive`. Pinning requires
+  `threadSection/list`, `threadSection/create` and `thread/section/move`.
+  The optional experimental `project/list` API provides the
   project catalog. Tested with Codex CLI 0.180.0.
 
 ## Install
@@ -32,16 +34,16 @@ Put this checkout on `load-path` and bind the entry point:
   :bind ("C-x c" . codex-sidebar-open))
 ```
 
-`M-x codex-sidebar-open` opens the sidebar on the left. Press `p` to browse a
+`M-x codex-sidebar-open` opens the sidebar on the left. Press `P` to browse a
 project, or `n` to choose where a new thread should start. Inside a project,
 `n` uses that project and asks which folder to use if it has several. Selecting
-a live thread reuses its buffer; selecting a closed thread resumes its saved ID in a
+a live thread reuses its buffer. Selecting a closed thread resumes its saved ID in a
 new terminal. Buffers are identified by thread ID, so multiple conversations in one
 project are independent.
 
-Opening a new, resumed, or already running thread automatically adds its enclosing
+Opening a local thread automatically adds its enclosing
 Git repository to Projectile, so it appears in your project switcher even if you
-never open a file. Ordinary directories are left alone; Git worktrees are supported.
+never open a file. Ordinary directories are left alone. Git worktrees are supported.
 
 ## Doom Emacs and Ghostel
 
@@ -104,14 +106,19 @@ No Doom or Evil package is required to use Ghostel. In plain Emacs, set
 
 Click a tab above the terminal to switch between running threads. The active
 tab has a ▸ marker. Hover over a short title for the full title and directory.
-Tabs stay in opening order across projects. Closing the terminal removes its
-tab and leaves saved history available in the sidebar.
+Tabs stay in opening order across projects. The arrows at the left retrace
+your visits within this window. Going back and selecting another tab starts
+a new path. Closed tabs are skipped. Closing a terminal keeps saved history
+in the sidebar. Unsent text can be lost when you close a terminal.
 
 | Keys in a thread | Action |
 |---|---|
-| `Tab` | Focus the sidebar on this thread, revealing it if needed |
-| `C-c Tab` | Forward Tab to the Codex CLI for completion |
-| `C-[` / `C-]` | Previous / next thread in Evil normal and insert states |
+| `Shift-Tab` | Focus the sidebar on this thread, revealing it if needed |
+| `Tab` or `C-c Tab` | Forward Tab to the Codex CLI for completion |
+| `C-[` / `C-]` or `M-[` / `M-]` | Previous / next thread in tab order, in Evil normal or insert state |
+| `C-c ←` / `C-c →` or click ← / → | Back / forward through visited tabs |
+| `C-c w` or click × | Close a terminal tab |
+| `C-c !` | Go to the most recent notifying tab |
 | `C-c 1` through `C-c 9` | Jump to a numbered thread |
 | `C-c ]` / `C-c [` | Next / previous thread, wrapping at the ends |
 | `gt` / `gT` in Evil normal state | Next / previous thread |
@@ -138,12 +145,47 @@ before pressing Enter. Ordinary text uses your usual paste command.
 
 ## Choosing a project
 
-Press `p` for a searchable list of Codex projects, folders from history and
+Press `P` for a searchable list of Codex projects, folders from history and
 Projectile folders. Select **Open folder…** for any other local directory.
 An explicitly added folder stays in Emacs. Browsing never creates, renames or
 reorders projects in the Codex app. Project membership follows the server's
 assignment when available and otherwise uses the closest enclosing project
 folder. Existing threads always resume in their original working directory.
+
+## SSH hosts
+
+Add one entry per destination. The name is a display label. Use an OpenSSH
+alias or a `user@host` destination. Leave ports, identities and jump hosts
+in your SSH configuration. Store personal settings outside shared dotfiles.
+
+```elisp
+(setq codex-sidebar-remotes
+      '(("Build" :host "build-box" :directory "/srv/work")
+        ("Lab" :host "dev@lab.example.org" :directory "/home/dev/src"
+         :executable "/opt/codex/bin/codex")))
+```
+
+- First verify the host and sign in to Codex on it. The remote shell must
+  support POSIX command quoting. Set `:executable` if the noninteractive
+  shell cannot find `codex`. Use the same remote account and `CODEX_HOME`
+  as the other Codex client.
+- The host needs a running Codex daemon with `app-server proxy` and a CLI
+  supporting `--remote unix://`. To start a stopped daemon, run
+  `codex app-server daemon start` on that host.
+- Under **Remote**, press Enter on a host to connect or reconnect. Tab folds
+  rows without connecting. Press `x` to disconnect the metadata channel.
+  Open terminals keep their own SSH connections. A disconnected host retains
+  its last list in memory. Reconnect before changing its threads.
+- Each host shows its own unarchived history, with pinned threads first.
+  Search includes the host label. Enter resumes a thread in its saved directory.
+  Press `n` on a host to start in its configured directory or on a thread to
+  use that thread's directory. Remote directories stay out of local Projectile.
+- Emacs starts OpenSSH in batch mode with strict host checking. Metadata uses
+  a binary pipe. Terminals use a separate PTY. The sidebar disables agent
+  forwarding and port forwarding. It does not transfer clipboard images,
+  local attachments, local CLI options or Codex credentials.
+- See `*Codex SSH NAME log*` for diagnostics. An idle, folded host needs no
+  periodic history checks unless notifications are monitoring an open tab.
 
 ## Sidebar keys
 
@@ -156,15 +198,20 @@ the sidebar and leave your leader keys available.
 | TAB | Fold or expand a section or project |
 | Shift-Tab | Return to the originating panel without closing the sidebar |
 | n | Start in the highlighted project, or choose one from elsewhere |
-| p | Choose a project or open a local folder |
+| P | Choose a project or open a local folder |
 | s | Toggle priority and recent order |
 | `j` / `k` (Evil) | Next / previous selectable row, skipping headings and help |
 | `h` / `l` (Evil) | Go to parent or fold / expand or open |
 | `gg` / `G` (Evil) | First / last selectable row |
 | `gr` (Evil) or `g` (plain Emacs) | Refresh history / reconnect after an error |
 | / | Search saved threads using Emacs completion |
-| r | Rename thread |
-| a | Archive thread, with confirmation; close its terminal first |
+| p | Pin or unpin in the server's Pinned section |
+| e or r | Edit thread title |
+| d or a | Archive with confirmation after closing its terminal and finishing any active turn |
+| u | Restore the last thread archived in this Emacs session |
+| x | Disconnect remote metadata |
+| ! | Jump to the most recent notifying tab |
+| ? | Show sidebar keys |
 | q | Hide sidebar |
 
 Priority puts requests for input or approval and errors first, then unread
@@ -198,13 +245,34 @@ in Evil or `g` in plain Emacs. The default history limit is 500 threads.
 
 ## Notifications
 
-To receive completion, approval, input and error notifications for open
-threads, set `(setq codex-sidebar-notify-function #'codex-sidebar-notify)`.
-The built-in notifier uses the Emacs echo area and also requests a desktop
-banner on macOS. It includes only the tab number and event type. System
-permissions and Focus affect banner visibility. Enabling notifications keeps
-periodic metadata checks active while a terminal is open, even when the
-sidebar is hidden.
+Set `(setq codex-sidebar-notify-function #'codex-sidebar-notify)` to receive
+alerts for completed turns, requests for approval or input, and errors.
+Press `!` in the sidebar or `C-c !` in a terminal to return to the last tab
+that notified you, even if the tab number has changed.
+
+Alerts use the Emacs echo area and, on macOS, Notification Center. By default
+the banner shows the event and tab number. To include a project or host label
+and the saved thread title, enable `codex-sidebar-notification-details`.
+The notifier never substitutes the first message for a missing title.
+A completion includes elapsed time when Emacs observed the start of the turn.
+
+For a dedicated macOS icon and per-app sound settings, run
+`./macos/install-notifier.sh` from this checkout. The script builds a local
+applet using macOS tools. It leaves an existing app untouched. Then add the
+following settings.
+
+```elisp
+(setq codex-sidebar-notification-app
+      (expand-file-name "~/Applications/Codex Sidebar.app")
+      codex-sidebar-notification-details t
+      codex-sidebar-notification-sounds
+      '((completed . "Glass") (approval . "Ping") (input . "Tink") (error . "Basso")))
+```
+
+Use `M-x codex-sidebar-preview-notification` to test a banner. Allow notifications
+and sounds for **Codex Sidebar** in macOS if prompted. With no configured app,
+the notifier falls back to `osascript`. Omit events from the sound list to
+silence them, or set the list to nil. Focus and system settings still apply.
 
 ## Configuration
 
@@ -215,8 +283,8 @@ sidebar is hidden.
   escape sequences that invoke Emacs commands or set the clipboard are
   disabled locally in Codex buffers.
 - `codex-sidebar-executable`: CLI name or absolute executable path.
-- `codex-sidebar-cli-arguments`: extra arguments passed to interactive Codex.
-- `codex-sidebar-remote-endpoint`: shared server endpoint (default `unix://`).
+- `codex-sidebar-cli-arguments`: extra arguments for local terminals.
+- `codex-sidebar-remote-endpoint`: local shared server endpoint (default `unix://`).
 - `codex-sidebar-width`: sidebar columns (default 42).
 - `codex-sidebar-history-limit` and `codex-sidebar-recent-count`: history size.
 - `codex-sidebar-project-chat-count` sets the number of threads shown before
@@ -233,14 +301,13 @@ sidebar is hidden.
   requires a different transport setup.
 
 Servers without a project catalog fall back to local folders from history.
-The local app-server list excludes threads stored on separate SSH hosts.
-Deleted project directories cannot be resumed until restored. TRAMP projects are
-not currently supported. Use the same `CODEX_HOME` environment in the app-server
+SSH profiles have their own history in the Remote section.
+Deleted project directories cannot be resumed until restored. Use OpenSSH profiles for remote projects. Use the same `CODEX_HOME` environment in the app-server
 and terminal to see the same saved threads.
 
 Errors appear in the sidebar. Server stderr is available in
-`*Codex sidebar server log*`. Requests are asynchronous and have deadlines;
-failure does not erase the last successfully loaded thread list.
+`*Codex sidebar server log*`. Requests are asynchronous and have deadlines.
+The last successful thread list remains visible on error.
 
 ## Development
 

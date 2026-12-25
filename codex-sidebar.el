@@ -1,7 +1,7 @@
 ;;; codex-sidebar.el --- Project and thread navigation for Codex CLI -*- lexical-binding: t; -*-
 
 ;; Author: Florian Margaine
-;; Version: 0.4.1
+;; Version: 0.5.0
 ;; Package-Requires: ((emacs "29.1") (projectile "2.8.0"))
 ;; Keywords: tools, terminals
 
@@ -58,6 +58,16 @@ Install the selected package and its native module separately."
 (defcustom codex-sidebar-remote-endpoint "unix://"
   "Shared endpoint for terminal threads.  Nil uses the CLI's local resume path."
   :type '(choice (const nil) string))
+(defcustom codex-sidebar-remotes nil
+  "SSH profiles, each of the form (NAME :host HOST :directory DIR ...).
+HOST is an OpenSSH destination or alias.  DIR is an absolute remote
+directory for new threads.  Optional :executable defaults to \"codex\".
+The remote Codex app-server daemon must already be running.  Connections
+are made only when explicitly requested."
+  :type '(repeat (cons (string :tag "Name")
+                       (plist :options ((:host string) (:directory string)
+                                        (:executable string))))))
+
 (defcustom codex-sidebar-width 42 "Sidebar width in columns." :type 'integer)
 (defcustom codex-sidebar-history-limit 500 "Maximum recent threads to fetch." :type 'integer)
 (defcustom codex-sidebar-refresh-interval 5
@@ -114,6 +124,75 @@ By default, register its Git repository in Projectile's known projects."
   "Read KEY from a JSON OBJECT."
   (and (hash-table-p object) (gethash key object)))
 
+;; Key by the entire profile.  Editing a destination must never redirect an
+;; existing tab, a pending action or an undo to a different machine.
+(cl-defstruct (codex-sidebar--ssh (:constructor codex-sidebar--make-ssh))
+  process expanded refreshing refresh-timer threads (generation 0) (status "Connect"))
+
+(defvar codex-sidebar--ssh-states (make-hash-table :test #'equal))
+
+(defun codex-sidebar--ssh-state (profile)
+  (or (gethash profile codex-sidebar--ssh-states)
+      (puthash profile (codex-sidebar--make-ssh) codex-sidebar--ssh-states)))
+
+(defun codex-sidebar--ssh-command (profile args &optional terminal)
+  "Build an OpenSSH argv for PROFILE and Codex ARGS.
+Use a clean binary pipe for metadata and a PTY for a TERMINAL.  SSH
+passes its remote command to a shell, so quote each argument separately."
+  (let* ((options (cdr profile))
+         (host (plist-get options :host))
+         (exe (or (plist-get options :executable) "codex"))
+         (command (cons exe args)))
+    (unless (and (stringp host) (not (string-empty-p host))
+                 (not (string-prefix-p "-" host))
+                 (not (string-match-p "[[:space:][:cntrl:]]" host)))
+      (user-error "Set :host to an OpenSSH destination"))
+    (unless (and (seq-every-p (lambda (arg) (and (stringp arg)
+                                                 (not (string-match-p "[[:cntrl:]]" arg))))
+                              command)
+                 (not (string-empty-p exe)) (not (string-prefix-p "-" exe)))
+      (user-error "Invalid remote Codex command"))
+    (list "ssh" (if terminal "-tt" "-T")
+          "-o" "BatchMode=yes" "-o" "StrictHostKeyChecking=yes"
+          "-o" "ClearAllForwardings=yes" "-o" "ForwardAgent=no"
+          "-o" "ConnectTimeout=10" "-o" "ServerAliveInterval=30"
+          "--" host (concat "exec " (mapconcat #'shell-quote-argument command " ")))))
+
+(defun codex-sidebar--key (profile id)
+  "Qualify ID by PROFILE within Emacs only."
+  (if profile (cons profile id) id))
+
+(defun codex-sidebar--thread-key (thread)
+  (codex-sidebar--key (gethash :remote thread) (gethash "id" thread)))
+
+(defun codex-sidebar--history (profile)
+  (if profile (codex-sidebar--ssh-threads (codex-sidebar--ssh-state profile))
+    codex-sidebar--threads))
+
+(defun codex-sidebar--set-history (profile threads)
+  (if profile (setf (codex-sidebar--ssh-threads (codex-sidebar--ssh-state profile)) threads)
+    (setq codex-sidebar--threads threads)))
+
+(defun codex-sidebar--all-threads ()
+  (append codex-sidebar--threads
+          (cl-loop for profile in codex-sidebar-remotes
+                   append (codex-sidebar--history profile))))
+
+(defun codex-sidebar--ssh-ready-p (profile)
+  (let ((process (codex-sidebar--ssh-process (codex-sidebar--ssh-state profile))))
+    (and (process-live-p process) (process-get process 'codex-ready))))
+
+(defun codex-sidebar--ssh-error (profile reason)
+  (setf (codex-sidebar--ssh-status (codex-sidebar--ssh-state profile)) reason
+        (codex-sidebar--ssh-refreshing (codex-sidebar--ssh-state profile)) nil)
+  (codex-sidebar--schedule-render)
+  (message "Codex SSH (%s): %s" (car profile) reason))
+
+(defun codex-sidebar--process-error (process reason)
+  (if-let* ((profile (process-get process 'codex-remote)))
+      (codex-sidebar--ssh-error profile reason)
+    (codex-sidebar--error reason)))
+
 (defvar codex-sidebar--directory-cache nil
   "Directory cache bound for the duration of a sidebar render.")
 
@@ -157,7 +236,7 @@ By default, register its Git repository in Projectile's known projects."
                                       (stringp (plist-get p :name))))
                      (plist-get state :projects))
                     codex-sidebar--collapsed (seq-intersection (plist-get state :collapsed)
-                                                               '(pinned recents projects))
+                                                               '(pinned recents projects remote))
                     codex-sidebar--sort (if (eq (plist-get state :sort) 'recent) 'recent 'priority)
                     codex-sidebar--expanded (cl-remove-if-not #'stringp (plist-get state :expanded)))))
         (error (display-warning 'codex-sidebar (error-message-string err)))))))
@@ -187,11 +266,11 @@ By default, register its Git repository in Projectile's known projects."
   (codex-sidebar--render)
   (message "Codex: %s" message-text))
 
-(defun codex-sidebar--send (message-object)
+(defun codex-sidebar--send (message-object process)
   (let ((text (json-serialize message-object :null-object nil :false-object :false)))
-    (if (process-get codex-sidebar--process 'websocket)
-        (codex-sidebar--ws-send codex-sidebar--process 1 (encode-coding-string text 'utf-8))
-      (process-send-string codex-sidebar--process (concat text "\n")))))
+    (if (process-get process 'websocket)
+        (codex-sidebar--ws-send process 1 (encode-coding-string text 'utf-8))
+      (process-send-string process (concat text "\n")))))
 
 (defun codex-sidebar--bytes (number count)
   (apply #'unibyte-string
@@ -230,7 +309,7 @@ By default, register its Git repository in Projectile's known projects."
                 (setq data (substring data (+ end 4)))
                 (process-put process 'upgraded t)
                 (when-let* ((timer (process-get process 'upgrade-timer))) (cancel-timer timer))
-                (codex-sidebar--initialize))))
+                (codex-sidebar--initialize process))))
           (when (process-get process 'upgraded)
             (let ((continue t))
               (while (and continue (>= (length data) 2))
@@ -264,14 +343,14 @@ By default, register its Git repository in Projectile's known projects."
                                (codex-sidebar--dispatch
                                 (json-parse-string (decode-coding-string payload 'utf-8)
                                                    :object-type 'hash-table :array-type 'list
-                                                   :null-object nil :false-object :false))))
+                                                   :null-object nil :false-object :false) process)))
                             (_ (error "Unsupported WebSocket opcode %s" opcode)))))))))))
           (process-put process 'wire-input data))
       (error
-       (codex-sidebar--error (error-message-string err))
+       (codex-sidebar--process-error process (error-message-string err))
        (when (process-live-p process) (delete-process process))))))
 
-(defun codex-sidebar--rpc-now (method params success failure)
+(cl-defun codex-sidebar--rpc-now (method params success failure &optional (process codex-sidebar--process))
   (let* ((id (cl-incf codex-sidebar--sequence))
          (timer (run-at-time
                  codex-sidebar-request-timeout nil
@@ -279,44 +358,48 @@ By default, register its Git repository in Projectile's known projects."
                    (when-let* ((pending (gethash id codex-sidebar--pending)))
                      (remhash id codex-sidebar--pending)
                      (funcall (nth 1 pending) (format "%s timed out; refresh to retry" method)))))))
-    (puthash id (list success failure timer) codex-sidebar--pending)
-    (codex-sidebar--send `((id . ,id) (method . ,method) (params . ,params)))))
+    (puthash id (list success failure timer process) codex-sidebar--pending)
+    (codex-sidebar--send `((id . ,id) (method . ,method) (params . ,params)) process)))
 
-(defun codex-sidebar--dispatch (message-object)
-  (let ((id (codex-sidebar--get message-object "id")))
+(defun codex-sidebar--dispatch (message-object &optional process)
+  (let ((id (codex-sidebar--get message-object "id"))
+        (profile (and process (process-get process 'codex-remote))))
     (cond
      (id
-      (when-let* ((pending (gethash id codex-sidebar--pending)))
+      (when-let* ((pending (gethash id codex-sidebar--pending))
+                  ((eq (nth 3 pending) process)))
         (remhash id codex-sidebar--pending)
         (cancel-timer (nth 2 pending))
         (if-let* ((failure (codex-sidebar--get message-object "error")))
             (funcall (nth 1 pending) (or (codex-sidebar--get failure "message") "RPC error"))
           (funcall (car pending) (codex-sidebar--get message-object "result")))))
-     ((equal (gethash "method" message-object) "project/changed")
+     ((and (not profile) (equal (gethash "method" message-object) "project/changed"))
       (codex-sidebar--fetch-projects))
      ((member (gethash "method" message-object)
               '("thread/status/changed" "thread/readState/changed" "thread/settings/updated"))
-      (codex-sidebar--update-thread (gethash "method" message-object) (gethash "params" message-object)))
+      (codex-sidebar--update-thread (gethash "method" message-object) (gethash "params" message-object) profile))
      ((member (codex-sidebar--get message-object "method")
               '("thread/started" "thread/archived" "thread/name/updated"
                 "thread/section/changed" "thread/project/updated" "turn/completed" "turn/started"))
       (when (member (gethash "method" message-object) '("turn/started" "turn/completed"))
-        (codex-sidebar--update-thread (gethash "method" message-object) (gethash "params" message-object)))
+        (codex-sidebar--update-thread (gethash "method" message-object) (gethash "params" message-object) profile))
       (when (equal (codex-sidebar--get message-object "method") "thread/started")
         (codex-sidebar--adopt-thread
-         (codex-sidebar--get (codex-sidebar--get message-object "params") "thread")))
-      (codex-sidebar--schedule-refresh)))))
+         (codex-sidebar--get (codex-sidebar--get message-object "params") "thread") profile))
+      (codex-sidebar--schedule-refresh profile)))))
 
-(defun codex-sidebar--adopt-thread (thread)
+(defun codex-sidebar--adopt-thread (thread &optional profile)
   "Associate a fresh CLI terminal with its server-issued THREAD identifier."
+  (when profile (puthash :remote profile thread))
   (let* ((root (codex-sidebar--thread-root thread))
          (draft (cl-find-if
                  (lambda (d)
-                   (and (string-prefix-p "pending:" (gethash "id" d))
+                   (and (equal profile (gethash :remote d))
+                        (string-prefix-p "pending:" (gethash "id" d))
                         (equal root (codex-sidebar--thread-root d))))
                  codex-sidebar--drafts)))
     (when draft
-      (let* ((old-id (gethash "id" draft)) (id (gethash "id" thread))
+      (let* ((old-id (codex-sidebar--thread-key draft)) (id (codex-sidebar--thread-key thread))
              (buffer (gethash old-id codex-sidebar--terminals)))
         (maphash (lambda (key value) (puthash key value draft)) thread)
         (remhash old-id codex-sidebar--terminals)
@@ -325,9 +408,9 @@ By default, register its Git repository in Projectile's known projects."
           (with-current-buffer buffer
             (setq codex-sidebar-thread-id id)
             (rename-buffer (format "*codex %s %s*"
-                                   (file-name-nondirectory (directory-file-name root))
-                                   (substring id 0 (min 8 (length id)))) t)))
-        (setq codex-sidebar--starting (delete root codex-sidebar--starting))
+                                   (or (car profile) (file-name-nondirectory (directory-file-name root)))
+                                   (format "%.8s" (gethash "id" thread))) t)))
+        (setq codex-sidebar--starting (delete (codex-sidebar--key profile root) codex-sidebar--starting))
         (codex-sidebar--render)))))
 
 (defun codex-sidebar--filter (process text)
@@ -341,21 +424,73 @@ By default, register its Git repository in Projectile's known projects."
           (condition-case err
               (codex-sidebar--dispatch
                (json-parse-string line :object-type 'hash-table :array-type 'list
-                                  :null-object nil :false-object :false))
-            (error (codex-sidebar--error (error-message-string err)))))))
+                                  :null-object nil :false-object :false) process)
+            (error (codex-sidebar--process-error process (error-message-string err)))))))
     (process-put process 'partial (substring data start))))
 
 (defun codex-sidebar--sentinel (process event)
   (when-let* ((timer (process-get process 'upgrade-timer))) (cancel-timer timer))
-  (when (and (eq process codex-sidebar--process) (not (process-live-p process)))
-    (setq codex-sidebar--ready nil codex-sidebar--process nil)
-    (let ((pending codex-sidebar--pending) (queue codex-sidebar--queue))
-      (setq codex-sidebar--pending (make-hash-table :test #'eql) codex-sidebar--queue nil)
-      (maphash (lambda (_id request)
-                 (cancel-timer (nth 2 request))
-                 (funcall (nth 1 request) (concat "Metadata server stopped: " (string-trim event))))
-               pending)
-      (dolist (request queue) (funcall (nth 3 request) "Metadata server stopped; refresh to reconnect")))))
+  (unless (process-live-p process)
+    (let* ((profile (process-get process 'codex-remote))
+           (state (and profile (codex-sidebar--ssh-state profile)))
+           (reason (concat "Metadata server stopped: " (string-trim event))))
+      (cond
+       (state
+        (when (eq (codex-sidebar--ssh-process state) process)
+          (cl-incf (codex-sidebar--ssh-generation state))
+          (setf (codex-sidebar--ssh-process state) nil
+                (codex-sidebar--ssh-refreshing state) nil
+                (codex-sidebar--ssh-status state) "Reconnect")
+          (codex-sidebar--schedule-render)))
+       ((eq process codex-sidebar--process)
+        (setq codex-sidebar--ready nil codex-sidebar--process nil)
+        (let ((queue codex-sidebar--queue))
+          (setq codex-sidebar--queue nil)
+          (dolist (request queue) (funcall (nth 3 request) reason)))))
+      ;; A connection can only complete or cancel its own requests.
+      (maphash (lambda (id request)
+                 (when (eq (nth 3 request) process)
+                   (remhash id codex-sidebar--pending)
+                   (cancel-timer (nth 2 request))
+                   (funcall (nth 1 request) reason)))
+               codex-sidebar--pending))))
+
+(defun codex-sidebar--handshake (process)
+  "Upgrade PROCESS's binary proxy stream to the Codex WebSocket protocol."
+  (let ((key (base64-encode-string
+              (apply #'unibyte-string (cl-loop repeat 16 collect (random 256))) t)))
+    (process-put process 'websocket t)
+    (process-put process 'ws-key key)
+    (process-put process 'upgrade-timer
+                 (run-at-time codex-sidebar-request-timeout nil
+                              (lambda ()
+                                (when (and (process-live-p process)
+                                           (not (process-get process 'upgraded)))
+                                  (codex-sidebar--process-error process "WebSocket handshake timed out")
+                                  (delete-process process)))))
+    (process-send-string process
+                         (concat "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                                 "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                                 "Sec-WebSocket-Key: " key "\r\n\r\n"))))
+
+(defun codex-sidebar--ssh-connect (profile)
+  "Open just the metadata channel for PROFILE."
+  (unless (member profile codex-sidebar-remotes) (user-error "Unknown SSH profile"))
+  (let ((state (codex-sidebar--ssh-state profile))
+        (default-directory (expand-file-name "~/")))
+    (unless (process-live-p (codex-sidebar--ssh-process state))
+      (let ((process
+             (make-process :name "codex-sidebar-ssh" :buffer nil
+                           :stderr (get-buffer-create (format "*Codex SSH %s log*" (car profile)))
+                           :command (codex-sidebar--ssh-command profile '("app-server" "proxy"))
+                           :coding 'binary :connection-type 'pipe :noquery t
+                           :filter #'codex-sidebar--wire-filter :sentinel #'codex-sidebar--sentinel)))
+        (process-put process 'codex-remote profile)
+        (setf (codex-sidebar--ssh-process state) process
+              (codex-sidebar--ssh-status state) "Connecting…")
+        (codex-sidebar--handshake process)))
+    (setf (codex-sidebar--ssh-expanded state) t)
+    (codex-sidebar--render)))
 
 (defun codex-sidebar--connect ()
   (unless (process-live-p codex-sidebar--process)
@@ -376,39 +511,40 @@ By default, register its Git repository in Projectile's known projects."
                           :coding (if (member "proxy" codex-sidebar-server-arguments) 'binary 'utf-8-unix)
                           :connection-type 'pipe :noquery t
                           :filter #'codex-sidebar--wire-filter :sentinel #'codex-sidebar--sentinel)))
-    (if (not (member "proxy" codex-sidebar-server-arguments))
-        (codex-sidebar--initialize)
-      (process-put codex-sidebar--process 'websocket t)
-      (let ((key (base64-encode-string
-                  (apply #'unibyte-string (cl-loop repeat 16 collect (random 256))) t))
-            (process codex-sidebar--process))
-        (process-put process 'ws-key key)
-        (process-put process 'upgrade-timer
-                     (run-at-time codex-sidebar-request-timeout nil
-                                  (lambda ()
-                                    (unless (process-get process 'upgraded)
-                                      (codex-sidebar--error "Codex WebSocket handshake timed out")
-                                      (when (process-live-p process) (delete-process process))))))
-        (process-send-string process
-                             (concat "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
-                                     "Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
-                                     "Sec-WebSocket-Key: " key "\r\n\r\n"))))))
+    (if (member "proxy" codex-sidebar-server-arguments)
+        (codex-sidebar--handshake codex-sidebar--process)
+      (codex-sidebar--initialize codex-sidebar--process))))
 
-(defun codex-sidebar--initialize ()
-    (codex-sidebar--rpc-now
-     "initialize" '((clientInfo . ((name . "codex_sidebar")
-                                   (title . "Emacs Codex Sidebar") (version . "0.4.1")))
-                     (capabilities . ((experimentalApi . t))))
-     (lambda (_result)
-       (codex-sidebar--send '((method . "initialized")))
+(defun codex-sidebar--initialize (process)
+  (codex-sidebar--rpc-now
+   "initialize" '((clientInfo . ((name . "codex_sidebar")
+                                 (title . "Emacs Codex Sidebar") (version . "0.5.0")))
+                   (capabilities . ((experimentalApi . t))))
+   (lambda (_result)
+     (codex-sidebar--send '((method . "initialized")) process)
+     (if-let* ((profile (process-get process 'codex-remote)))
+         (progn (process-put process 'codex-ready t)
+                (codex-sidebar--ssh-refresh profile))
        (setq codex-sidebar--ready t)
        (codex-sidebar--fetch-projects)
        (let ((queue codex-sidebar--queue))
          (setq codex-sidebar--queue nil)
-         (dolist (request queue) (apply #'codex-sidebar--rpc-now request))))
-     (lambda (error-text)
-       (when (process-live-p codex-sidebar--process) (delete-process codex-sidebar--process))
-       (codex-sidebar--error error-text))))
+         (dolist (request queue) (apply #'codex-sidebar--rpc-now request)))))
+   (lambda (error-text)
+     (when (process-live-p process) (delete-process process))
+     (codex-sidebar--process-error process error-text))
+   process))
+
+(defun codex-sidebar--request-for (profile method params success &optional failure)
+  "Send METHOD to PROFILE or to the local client for nil.
+Never start an SSH connection implicitly, including when undoing an archive."
+  (if (not profile)
+      (codex-sidebar--request method params success failure)
+    (let ((fail (or failure (apply-partially #'codex-sidebar--ssh-error profile))))
+      (if (and (member profile codex-sidebar-remotes) (codex-sidebar--ssh-ready-p profile))
+          (codex-sidebar--rpc-now method params success fail
+                                  (codex-sidebar--ssh-process (codex-sidebar--ssh-state profile)))
+        (funcall fail "Connect to this host first")))))
 
 (defun codex-sidebar--request (method params success &optional failure)
   "Send an asynchronous metadata request; never block Emacs waiting for a reply."
@@ -466,36 +602,127 @@ EVENT is one of `completed', `input', `approval' or `error'.  Set this to
 
 (defvar codex-sidebar--activities (make-hash-table :test #'equal))
 
-(defun codex-sidebar-notify (event buffer)
-  "Notify about EVENT in BUFFER without publishing conversation content."
-  (let* ((index (cl-position buffer (codex-sidebar--chat-buffers)))
-         (label (if index (format "Thread %d" (1+ index)) "Thread"))
-         (body (pcase event
-                 ('approval "Approval required")
-                 ('input "Waiting for your reply")
-                 ('error "The turn failed")
-                 ('completed "Turn complete")))
-         (title (concat "Codex · " label)))
-    (message "%s — %s" title body)
-    (when (and (eq system-type 'darwin) (file-executable-p "/usr/bin/osascript"))
+(defcustom codex-sidebar-notification-app nil
+  "Optional macOS notification app built with macos/install-notifier.sh.
+When unset or missing, use the built-in AppleScript runner."
+  :type '(choice (const :tag "Use osascript" nil) directory))
+
+(defcustom codex-sidebar-notification-details nil
+  "Include project and saved thread names in notifications.
+Leave nil for shared screens.  A prompt preview is never used as a title."
+  :type 'boolean)
+
+(defcustom codex-sidebar-notification-sounds
+  '((completed . "Glass") (approval . "Ping") (input . "Tink") (error . "Basso"))
+  "macOS notification sound names by event.  Omit an event to silence it."
+  :type '(alist :key-type (choice (const completed) (const approval) (const input) (const error))
+                :value-type string))
+
+(defvar codex-sidebar--last-notified nil)
+(defvar-local codex-sidebar--turn-start nil)
+
+(defconst codex-sidebar--notification-script
+  "on run argv
+  set {heading, contextLine, detail, chime} to argv
+  if chime is \"\" then
+    display notification detail with title heading subtitle contextLine
+  else
+    display notification detail with title heading subtitle contextLine sound name chime
+  end if
+end run"
+  "Pass all notification content as data, separate from the AppleScript.")
+
+(defun codex-sidebar--notification-project (thread)
+  "Return the project label for THREAD without exposing full paths."
+  (when thread
+    (or (car (gethash :remote thread))
+        (plist-get (codex-sidebar--project-for thread codex-sidebar--catalog) :name)
+        (when-let* ((root (codex-sidebar--thread-root thread)))
+          (file-name-nondirectory (directory-file-name root))))))
+
+(defun codex-sidebar--notification-line (text width)
+  (when (and (stringp text) (not (string-blank-p text)))
+    (truncate-string-to-width
+     (string-trim (replace-regexp-in-string "[[:cntrl:]]+" " " text)) width nil nil "…")))
+
+(defun codex-sidebar--desktop-notification (title subtitle body sound)
+  (when (and (eq system-type 'darwin) (file-executable-p "/usr/bin/osascript"))
+    (let* ((default-directory (expand-file-name "~/"))
+           (app (and codex-sidebar-notification-app
+                     (not (file-remote-p codex-sidebar-notification-app))
+                     (expand-file-name codex-sidebar-notification-app)))
+           (sender (if (and app (file-directory-p app))
+                       (list "/usr/bin/open" "-gnW" app "--args" "--notify")
+                     (list "/usr/bin/osascript" "-e" codex-sidebar--notification-script "--"))))
       (make-process
        :name "codex-sidebar-notify" :buffer nil :noquery t :connection-type 'pipe
-       :command (list "/usr/bin/osascript" "-e"
-                      "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run"
-                      body title)))))
+       :command (append sender (list title subtitle body (or sound "")))
+       :sentinel (lambda (process _event)
+                   (when (and (eq (process-status process) 'exit)
+                              (/= (process-exit-status process) 0))
+                     (message "Codex could not deliver the macOS notification")))))))
+
+(defun codex-sidebar-notify (event buffer)
+  "Notify about EVENT in BUFFER using its saved title when enabled."
+  (let* ((id (buffer-local-value 'codex-sidebar-thread-id buffer))
+         (index (cl-position buffer (codex-sidebar--chat-buffers)))
+         (thread (and codex-sidebar-notification-details
+                      (cl-find id (codex-sidebar--history (car-safe id))
+                               :test #'equal :key #'codex-sidebar--thread-key)))
+         (project (codex-sidebar--notification-line (codex-sidebar--notification-project thread) 38))
+         (name (codex-sidebar--notification-line (codex-sidebar--get thread "name") 110))
+         (start (buffer-local-value 'codex-sidebar--turn-start buffer))
+         (elapsed (and start (eq event 'completed) (floor (- (float-time) start))))
+         (duration (when (and elapsed (>= elapsed 5))
+                     (if (< elapsed 60) (format "%ds" elapsed)
+                       (format "%dm %02ds" (/ elapsed 60) (% elapsed 60)))))
+         (context (string-join (delq nil (list project (when index (format "Tab %d" (1+ index)))
+                                                duration)) " · "))
+         (title (concat "Codex · "
+                        (pcase event
+                          ('approval "Approval needed")
+                          ('input "Waiting for your reply")
+                          ('error "Turn failed")
+                          ('completed "Ready for review"))))
+         (body (or name "Press C-c ! in a Codex tab to return to this thread.")))
+    (setq codex-sidebar--last-notified buffer)
+    (message "%s  %s%s" title context (if name (concat "  —  " name) ""))
+    (codex-sidebar--desktop-notification title context body
+                                         (alist-get event codex-sidebar-notification-sounds))))
+
+(defun codex-sidebar-last-notification ()
+  "Jump to the last notifying tab even if its number has changed."
+  (interactive)
+  (let ((buffer codex-sidebar--last-notified)
+        (switch-to-buffer-obey-display-actions nil))
+    (unless (memq buffer (codex-sidebar--chat-buffers))
+      (user-error "No notification from an open thread"))
+    (if (bound-and-true-p codex-sidebar-terminal-mode)
+        (switch-to-buffer buffer)
+      (pop-to-buffer buffer '((display-buffer-use-some-window display-buffer-pop-up-window))))
+    (codex-sidebar--remember-tab (selected-window))))
+
+(defun codex-sidebar-preview-notification ()
+  "Request one macOS test notification without touching a thread."
+  (interactive)
+  (codex-sidebar--desktop-notification
+   "Codex · Ready for review" "Codex Sidebar · Notification preview"
+   "Thread alerts are enabled in Emacs." (alist-get 'completed codex-sidebar-notification-sounds)))
 
 (defun codex-sidebar--observe-activity ()
   "Track server transitions in live terminals, including polling updates."
   (when codex-sidebar-notify-function
     (let ((states (make-hash-table :test #'equal)))
-      (dolist (thread codex-sidebar--threads)
-        (when-let* ((id (codex-sidebar--get thread "id"))
+      (dolist (thread (codex-sidebar--all-threads))
+        (when-let* ((id (codex-sidebar--thread-key thread))
                     (buffer (codex-sidebar--live-buffer id)))
           (let* ((before (gethash id codex-sidebar--activities))
                  (after (codex-sidebar--activity thread))
                  (event (cond ((memq after '(approval input error)) after)
                               ((and (eq before 'working) (memq after '(idle unread)))
                                'completed))))
+            (when (and (eq after 'working) (memq before '(idle unread error)))
+              (with-current-buffer buffer (setq codex-sidebar--turn-start (float-time))))
             (puthash id after states)
             (when (and event before (not (eq before after)))
               (condition-case err
@@ -503,11 +730,12 @@ EVENT is one of `completed', `input', `approval' or `error'.  Set this to
                 (error (message "Thread notification failed: %s" (error-message-string err))))))))
       (setq codex-sidebar--activities states))))
 
-(defun codex-sidebar--update-thread (method params)
+(defun codex-sidebar--update-thread (method params &optional profile)
   "Apply a metadata notification without opening or resuming a thread."
-  (let* ((id (codex-sidebar--get params "threadId"))
-         (thread (and id (cl-find id codex-sidebar--threads :test #'equal
-                                  :key (lambda (item) (gethash "id" item))))))
+  (let* ((raw (codex-sidebar--get params "threadId"))
+         (id (codex-sidebar--key profile raw))
+         (thread (and raw (cl-find id (codex-sidebar--history profile)
+                                   :test #'equal :key #'codex-sidebar--thread-key))))
     (when thread
       (pcase method
         ((or "turn/started" "turn/completed")
@@ -528,15 +756,24 @@ EVENT is one of `completed', `input', `approval' or `error'.  Set this to
       (codex-sidebar--schedule-render))))
 
 (defun codex-sidebar--poll ()
-  "Refresh visible history or monitor open terminals for notifications."
-  (when (and (or (and (get-buffer "*Codex*") (get-buffer-window "*Codex*" 'visible))
-                 (and codex-sidebar-notify-function (codex-sidebar--chat-buffers)))
-             codex-sidebar--ready (not codex-sidebar--refreshing)
-             (not (active-minibuffer-window))
-             (> codex-sidebar-refresh-interval 0)
-             (>= (- (float-time) codex-sidebar--last-refresh)
-                 (1- codex-sidebar-refresh-interval)))
-    (codex-sidebar-refresh)))
+  "Refresh visible history and hosts with open terminals being monitored."
+  (when (and (not (active-minibuffer-window)) (> codex-sidebar-refresh-interval 0))
+    (let ((visible (and (get-buffer "*Codex*") (get-buffer-window "*Codex*" 'visible)))
+          (watched (when codex-sidebar-notify-function
+                     (mapcar (lambda (buf) (car-safe (buffer-local-value 'codex-sidebar-thread-id buf)))
+                             (codex-sidebar--chat-buffers)))))
+      (dolist (profile codex-sidebar-remotes)
+        (let ((state (codex-sidebar--ssh-state profile)))
+          (when (and (not (codex-sidebar--ssh-refreshing state))
+                     (or (member profile watched)
+                         (and visible (not (memq 'remote codex-sidebar--collapsed))
+                              (codex-sidebar--ssh-expanded state))))
+            (codex-sidebar--ssh-refresh profile))))
+      (when (and (or visible (memq nil watched)) codex-sidebar--ready
+                 (not codex-sidebar--refreshing)
+                 (>= (- (float-time) codex-sidebar--last-refresh)
+                     (1- codex-sidebar-refresh-interval)))
+        (codex-sidebar-refresh)))))
 
 (defun codex-sidebar--stop-poll ()
   (when (timerp codex-sidebar--poll-timer)
@@ -555,48 +792,80 @@ EVENT is one of `completed', `input', `approval' or `error'.  Set this to
   "Refresh saved threads, then call ON-READY on success.
 Keep the current view on error."
   (interactive)
-  (when (and (called-interactively-p 'interactive) codex-sidebar--ready)
-    (codex-sidebar--fetch-projects))
+  (when (called-interactively-p 'interactive)
+    (dolist (profile codex-sidebar-remotes) (codex-sidebar--ssh-refresh profile))
+    (when codex-sidebar--ready (codex-sidebar--fetch-projects)))
   (setq codex-sidebar--refreshing t codex-sidebar--status "Loading history…"
         codex-sidebar--last-refresh (float-time))
   (let ((generation (cl-incf codex-sidebar--generation)))
     (codex-sidebar--fetch-page generation nil nil on-ready)))
 
-(defun codex-sidebar--fetch-page (generation cursor accumulated &optional on-ready)
-  (codex-sidebar--request
-   "thread/list"
-   `((limit . ,(min 100 (max 1 (- codex-sidebar-history-limit (length accumulated)))))
-     (sortKey . "updated_at") (cursor . ,cursor)
-     (sourceKinds . ["cli" "vscode" "appServer" "unknown"])
-     (modelProviders . []) (useStateDbOnly . t))
-   (lambda (result)
-     (when (= generation codex-sidebar--generation)
-       (when-let* ((states (codex-sidebar--get result "readStates")))
-         (dolist (thread (gethash "data" result))
-           (puthash "readState" (gethash (gethash "id" thread) states) thread)))
-       (let ((threads (append accumulated (codex-sidebar--get result "data")))
-             (next (codex-sidebar--get result "nextCursor")))
-         (if (and next (< (length threads) codex-sidebar-history-limit))
-             (codex-sidebar--fetch-page generation next threads on-ready)
-           ;; Codex indexes a new thread only after its first user message.  Keep
-           ;; empty tabs visible only while their terminal is still open.
-           (setq codex-sidebar--drafts
-                 (cl-remove-if
-                  (lambda (draft)
-                    (let ((id (codex-sidebar--get draft "id")))
-                      (or (cl-find id threads
-                                   :key (lambda (thread) (codex-sidebar--get thread "id")) :test #'equal)
-                          (not (or (codex-sidebar--live-buffer id)
-                                   (and (string-prefix-p "pending:" id)
-                                        (member (codex-sidebar--thread-root draft) codex-sidebar--starting)))))))
-                  codex-sidebar--drafts))
-           (setq codex-sidebar--threads (append codex-sidebar--drafts threads) codex-sidebar--refreshing nil
-                 codex-sidebar--status (format "%d threads%s" (length threads) (if next " (history limit reached)" "")))
-           (codex-sidebar--observe-activity)
-           (codex-sidebar--schedule-render)
-           (when on-ready (funcall on-ready))))))
-   (lambda (error-text)
-     (when (= generation codex-sidebar--generation) (codex-sidebar--error error-text)))))
+(defun codex-sidebar--ssh-refresh (profile)
+  "Fetch the latest history for a connected PROFILE."
+  (when (codex-sidebar--ssh-ready-p profile)
+    (let ((state (codex-sidebar--ssh-state profile)))
+      (setf (codex-sidebar--ssh-refreshing state) t)
+      (codex-sidebar--fetch-page (cl-incf (codex-sidebar--ssh-generation state))
+                                nil nil nil profile))))
+
+(defun codex-sidebar--refresh-for (profile)
+  (if profile (codex-sidebar--ssh-refresh profile) (codex-sidebar-refresh)))
+
+(defun codex-sidebar--merge-drafts (profile threads)
+  "Keep unindexed live terminals belonging to PROFILE ahead of THREADS."
+  (let (live)
+    (setq codex-sidebar--drafts
+          (cl-remove-if
+           (lambda (draft)
+             (when (equal profile (gethash :remote draft))
+               (let ((id (gethash "id" draft)))
+                 (if (or (cl-find id threads :key (lambda (th) (gethash "id" th)) :test #'equal)
+                         (not (or (codex-sidebar--live-buffer (codex-sidebar--thread-key draft))
+                                  (and (string-prefix-p "pending:" id)
+                                       (member (codex-sidebar--key profile (codex-sidebar--thread-root draft))
+                                               codex-sidebar--starting)))))
+                     t
+                   (push draft live)
+                   nil))))
+           codex-sidebar--drafts))
+    (nconc (nreverse live) threads)))
+
+(defun codex-sidebar--fetch-page (generation cursor accumulated &optional on-ready profile)
+  (let* ((state (and profile (codex-sidebar--ssh-state profile)))
+         (current (lambda () (= generation (if state (codex-sidebar--ssh-generation state)
+                                             codex-sidebar--generation)))))
+    (codex-sidebar--request-for
+     profile "thread/list"
+     `((limit . ,(min 100 (max 1 (- codex-sidebar-history-limit (length accumulated)))))
+       (sortKey . "updated_at") (cursor . ,cursor)
+       (modelProviders . [])
+       ,@(unless profile
+           '((sourceKinds . ["cli" "vscode" "appServer" "unknown"]) (useStateDbOnly . t))))
+     (lambda (result)
+       (when (funcall current)
+         (let* ((states (gethash "readStates" result))
+                (data (gethash "data" result))
+                (threads (append accumulated data))
+                (next (gethash "nextCursor" result)))
+           (dolist (thread data)
+             (when profile (puthash :remote profile thread))
+             (when states (puthash "readState" (gethash (gethash "id" thread) states) thread)))
+           (if (and next (< (length threads) codex-sidebar-history-limit))
+               (codex-sidebar--fetch-page generation next threads on-ready profile)
+             (codex-sidebar--set-history profile (codex-sidebar--merge-drafts profile threads))
+             (if state
+                 (setf (codex-sidebar--ssh-refreshing state) nil
+                       (codex-sidebar--ssh-status state)
+                       (format "Online · %d%s" (length threads) (if next "+" "")))
+               (setq codex-sidebar--refreshing nil
+                     codex-sidebar--status
+                     (format "%d threads%s" (length threads) (if next " (history limit reached)" ""))))
+             (codex-sidebar--observe-activity)
+             (codex-sidebar--schedule-render)
+             (when on-ready (funcall on-ready))))))
+     (lambda (reason)
+       (when (funcall current)
+         (if state (codex-sidebar--ssh-error profile reason) (codex-sidebar--error reason)))))))
 
 (defun codex-sidebar--schedule-render ()
   "Apply history updates after navigation has been idle for a moment."
@@ -607,14 +876,20 @@ Keep the current view on error."
              (setq codex-sidebar--render-timer nil)
              (codex-sidebar--render))))))
 
-(defun codex-sidebar--schedule-refresh ()
-  (unless (timerp codex-sidebar--refresh-timer)
-    (setq codex-sidebar--refresh-timer
-          (run-with-idle-timer .3 nil
-           (lambda ()
-             (setq codex-sidebar--refresh-timer nil)
-             (when (and (get-buffer "*Codex*") (not codex-sidebar--refreshing))
-               (codex-sidebar-refresh)))))))
+(defun codex-sidebar--schedule-refresh (&optional profile)
+  (let ((state (and profile (codex-sidebar--ssh-state profile))))
+    (unless (timerp (if state (codex-sidebar--ssh-refresh-timer state) codex-sidebar--refresh-timer))
+      (let ((timer (run-with-idle-timer
+                    .3 nil
+                    (lambda ()
+                      (if state
+                          (progn (setf (codex-sidebar--ssh-refresh-timer state) nil)
+                                 (codex-sidebar--ssh-refresh profile))
+                        (setq codex-sidebar--refresh-timer nil)
+                        (when (and (get-buffer "*Codex*") (not codex-sidebar--refreshing))
+                          (codex-sidebar-refresh)))))))
+        (if state (setf (codex-sidebar--ssh-refresh-timer state) timer)
+          (setq codex-sidebar--refresh-timer timer))))))
 
 (defun codex-sidebar--focus-refresh (_frame)
   (when (and (derived-mode-p 'codex-sidebar-mode) (not codex-sidebar--refreshing)
@@ -623,7 +898,8 @@ Keep the current view on error."
 
 (defun codex-sidebar--thread-root (thread)
   (when-let* ((cwd (codex-sidebar--get thread "cwd")))
-    (condition-case nil (codex-sidebar--directory cwd) (error cwd))))
+    (if (gethash :remote thread) cwd
+      (condition-case nil (codex-sidebar--directory cwd) (error cwd)))))
 
 (defun codex-sidebar--title (thread)
   (let ((title (or (codex-sidebar--get thread "name") (codex-sidebar--get thread "preview"))))
@@ -665,9 +941,9 @@ Keep the current view on error."
   (or (gethash "recencyAt" thread) (gethash "updatedAt" thread)
       (gethash "createdAt" thread) 0))
 
-(defun codex-sidebar--sorted-threads ()
+(defun codex-sidebar--sorted-threads (&optional profile)
   "Sort a copy so the thread picker and server pagination keep their order."
-  (cl-stable-sort (copy-sequence codex-sidebar--threads)
+  (cl-stable-sort (copy-sequence (codex-sidebar--history profile))
                   (lambda (a b)
                     (let ((x (codex-sidebar--priority a)) (y (codex-sidebar--priority b)))
                       (if (= x y) (> (codex-sidebar--recency a) (codex-sidebar--recency b))
@@ -696,7 +972,7 @@ Keep the current view on error."
             right)))
 
 (defun codex-sidebar--thread-row (thread group)
-  (let* ((id (gethash "id" thread))
+  (let* ((id (codex-sidebar--thread-key thread))
          (root (codex-sidebar--thread-root thread))
          (model (gethash "model" thread))
          (title (codex-sidebar--title thread))
@@ -715,9 +991,10 @@ Keep the current view on error."
     (codex-sidebar--row
      (codex-sidebar--columns
       (concat (if (symbolp group) "  " "    ") (propertize icon 'face face) " "
+              (if (and (gethash :remote thread) (codex-sidebar--pinned-p thread)) "★ " "")
               (if (eq state 'unread) (propertize title 'face 'bold) title))
       (propertize badge 'face face))
-     (list :kind 'thread :group group :id id :thread thread :root root
+     (list :kind 'thread :group group :id id :thread thread :root root :remote (gethash :remote thread)
            :help (string-join (delq nil (list title root model (symbol-name state)
                                               (and live "Terminal open"))) "\n")))))
 
@@ -791,6 +1068,37 @@ Keep the current view on error."
           (codex-sidebar--row (if full "    Show less" (format "    Show %d more…" extra))
                               (list :kind 'more :root root :group root) 'shadow))))))
 
+(defun codex-sidebar--remote-rows (profile)
+  (let* ((state (codex-sidebar--ssh-state profile))
+         (expanded (codex-sidebar--ssh-expanded state))
+         (status (codex-sidebar--ssh-status state))
+         (threads (codex-sidebar--sorted-threads profile)))
+    (codex-sidebar--row
+     (codex-sidebar--columns (concat (if expanded "  ▾ " "  ▸ ") (car profile))
+                             (propertize (truncate-string-to-width status 17 nil nil "…") 'face 'shadow))
+     (list :kind 'remote :id profile :remote profile :group 'remote
+           :help (concat status "\nEnter to connect or fold, x to disconnect metadata"))
+     'codex-sidebar-project-face)
+    (when expanded
+      (when (codex-sidebar--ssh-ready-p profile)
+        (codex-sidebar--row "    + New thread" (list :kind 'new :remote profile :group profile)
+                            'font-lock-function-name-face))
+      (dolist (thread (append (seq-filter #'codex-sidebar--pinned-p threads)
+                              (seq-remove #'codex-sidebar--pinned-p threads)))
+        (codex-sidebar--thread-row thread profile)))))
+
+(defun codex-sidebar-disconnect ()
+  "Disconnect the selected SSH browser, leaving interactive terminals alone."
+  (interactive)
+  (let* ((profile (plist-get (codex-sidebar--entry) :remote))
+         (state (and profile (codex-sidebar--ssh-state profile)))
+         (process (and state (codex-sidebar--ssh-process state))))
+    (unless (process-live-p process) (user-error "Choose a connected remote"))
+    (codex-sidebar--goto-row 'remote :id profile)
+    (setf (codex-sidebar--ssh-expanded state) nil)
+    (delete-process process)
+    (codex-sidebar--render)))
+
 (defun codex-sidebar--contents (projects)
   (let* ((threads (codex-sidebar--sorted-threads))
          (pinned (seq-filter #'codex-sidebar--pinned-p threads))
@@ -829,12 +1137,18 @@ Keep the current view on error."
         (codex-sidebar--row "  View all threads…" '(:kind search :group recents) 'shadow)))
     (insert "\n")
     (when (codex-sidebar--section 'projects "Projects" (length projects))
-      (codex-sidebar--row (codex-sidebar--columns "  + Open project…" (propertize "p" 'face 'shadow))
+      (codex-sidebar--row (codex-sidebar--columns "  + Open project…" (propertize "P" 'face 'shadow))
                           '(:kind picker :group projects) 'font-lock-function-name-face)
       (dolist (p projects)
         (codex-sidebar--project-rows p (nreverse (gethash (plist-get p :root) groups)))))
-    (insert "\n" (propertize (concat "  TAB fold  S-TAB return  n new  p project\n"
-                                    "  / search  r rename  a archive  q hide\n") 'face 'shadow))))
+    (when codex-sidebar-remotes
+      (insert "\n")
+      (when (codex-sidebar--section 'remote "Remote" (length codex-sidebar-remotes))
+        (mapc #'codex-sidebar--remote-rows codex-sidebar-remotes)))
+    (insert "\n" (propertize "  TAB fold  S-TAB switch  n new  P project\n" 'face 'shadow))
+    (insert (propertize "  p pin  e edit  d archive  u undo  " 'face 'shadow))
+    (insert-text-button "? help" 'follow-link t 'action (lambda (_) (codex-sidebar-help)))
+    (insert "\n")))
 
 (defun codex-sidebar--render ()
   (when-let* ((buffer (get-buffer "*Codex*")))
@@ -949,6 +1263,10 @@ Keep the current view on error."
      ((and (eq (plist-get entry :kind) 'project)
            (member (plist-get entry :root) codex-sidebar--expanded))
       (codex-sidebar-toggle-project))
+     ((and (eq (plist-get entry :kind) 'remote)
+           (codex-sidebar--ssh-expanded (codex-sidebar--ssh-state (plist-get entry :remote))))
+      (codex-sidebar-toggle-project))
+     ((consp group) (codex-sidebar--goto-row 'remote :id group))
      ((stringp group) (codex-sidebar--goto-row 'project :root group))
      (group (codex-sidebar--goto-row 'section :id group)))))
 
@@ -957,6 +1275,9 @@ Keep the current view on error."
   (interactive)
   (let* ((entry (codex-sidebar--entry))
          (open (pcase (plist-get entry :kind)
+                 ('remote (let ((profile (plist-get entry :remote)))
+                            (and (codex-sidebar--ssh-ready-p profile)
+                                 (codex-sidebar--ssh-expanded (codex-sidebar--ssh-state profile)))))
                  ('project (member (plist-get entry :root) codex-sidebar--expanded))
                  ('section (not (memq (plist-get entry :id) codex-sidebar--collapsed))))))
     (if open (codex-sidebar-next-entry 1) (codex-sidebar-activate))))
@@ -971,7 +1292,11 @@ Keep the current view on error."
 
 (defun codex-sidebar--reveal (id)
   "Reveal thread ID without changing the user's saved section preferences."
-  (unless (codex-sidebar--goto-row 'thread :id id)
+  (when (consp id)
+    (setq codex-sidebar--collapsed (delq 'remote codex-sidebar--collapsed))
+    (setf (codex-sidebar--ssh-expanded (codex-sidebar--ssh-state (car id))) t)
+    (codex-sidebar--render))
+  (unless (or (codex-sidebar--goto-row 'thread :id id) (consp id))
     (let* ((thread (cl-find id codex-sidebar--threads :test #'equal
                             :key (lambda (item) (gethash "id" item))))
            (codex-sidebar--directory-cache (make-hash-table :test #'equal))
@@ -1041,10 +1366,19 @@ Keep the current view on error."
     (codex-sidebar--goto-row 'project :root root)))
 
 (defun codex-sidebar-compose (&optional choose)
-  "Start a thread in this project.  With CHOOSE or outside a project, ask first."
+  "Start a thread here.  With CHOOSE, ask for a local project."
   (interactive "P")
   (let* ((entry (unless choose (codex-sidebar--entry)))
-         (group (plist-get entry :group))
+         (profile (plist-get entry :remote)))
+    (if profile
+        (codex-sidebar-new-chat (or (plist-get entry :root)
+                                    (plist-get (cdr profile) :directory)
+                                    (read-string "Absolute remote directory: "))
+                                profile)
+      (codex-sidebar--compose-local entry))))
+
+(defun codex-sidebar--compose-local (entry)
+  (let* ((group (plist-get entry :group))
          (project (or (plist-get entry :project)
                       (and (stringp group)
                            (cl-find group (codex-sidebar--all-projects t)
@@ -1069,6 +1403,11 @@ Keep the current view on error."
   (interactive)
   (let ((entry (codex-sidebar--entry)))
     (pcase (plist-get entry :kind)
+      ('remote
+       (let ((profile (plist-get entry :remote)))
+         (if (codex-sidebar--ssh-ready-p profile)
+             (codex-sidebar-toggle-project)
+           (codex-sidebar--ssh-connect profile))))
       ('thread (codex-sidebar--open-thread (plist-get entry :thread)))
       ((or 'compose 'new) (codex-sidebar-compose))
       ('picker (codex-sidebar-select-project))
@@ -1090,6 +1429,9 @@ Keep the current view on error."
          (id (plist-get entry :id))
          (root (plist-get entry :root)))
     (pcase kind
+      ('remote
+       (let ((state (codex-sidebar--ssh-state id)))
+         (setf (codex-sidebar--ssh-expanded state) (not (codex-sidebar--ssh-expanded state)))))
       ('section
        (if (memq id codex-sidebar--collapsed)
            (setq codex-sidebar--collapsed (delq id codex-sidebar--collapsed))
@@ -1100,10 +1442,10 @@ Keep the current view on error."
          (push root codex-sidebar--expanded)))
       (_ (when (plist-get entry :group)
            (codex-sidebar-parent)
-           (when (memq (plist-get (codex-sidebar--entry) :kind) '(section project))
+           (when (memq (plist-get (codex-sidebar--entry) :kind) '(section project remote))
              (codex-sidebar-toggle-project)))))
-    (when (memq kind '(section project))
-      (codex-sidebar--save-state)
+    (when (memq kind '(section project remote))
+      (unless (eq kind 'remote) (codex-sidebar--save-state))
       (codex-sidebar--render))))
 
 ;;; Thread tabs
@@ -1124,17 +1466,82 @@ Keep the current view on error."
                     (< (buffer-local-value 'codex-sidebar--tab-order a)
                        (buffer-local-value 'codex-sidebar--tab-order b))))))
 
+;; Window-local visit order is independent of the stable numbered tabs.
+;; Buffer objects keep their identity when a new draft gets its server ID.
+(defun codex-sidebar--remember-tab (window)
+  "Record visits in WINDOW, including native tab clicks and buffer switches."
+  (let* ((current (window-buffer window))
+         (history (window-parameter window 'codex-sidebar-history))
+         (previous (nth 1 history)))
+    (when (and (buffer-local-value 'codex-sidebar--tab-order current)
+               (not (eq current previous)))
+      (let ((back (if history
+                      (cons previous (car history))
+                    (let ((tabs (codex-sidebar--chat-buffers)))
+                      (cl-loop for (buffer) in (window-prev-buffers window)
+                               when (and (not (eq buffer current)) (memq buffer tabs))
+                               collect buffer)))))
+        (set-window-parameter window 'codex-sidebar-history
+                              (list (seq-take back 100) current nil))))))
+
+(defun codex-sidebar--visit-stack (forward)
+  "Return the live part of the visit stack in direction FORWARD."
+  (let* ((window (selected-window))
+         (history (window-parameter window 'codex-sidebar-history))
+         (tabs (codex-sidebar--chat-buffers)))
+    (seq-drop-while (lambda (buf) (or (eq buf (window-buffer window)) (not (memq buf tabs))))
+                    (nth (if forward 2 0) history))))
+
+(defun codex-sidebar--visit (forward)
+  (let ((window (selected-window))
+        (switch-to-buffer-obey-display-actions nil))
+    (codex-sidebar--remember-tab window)
+    (let* ((history (window-parameter window 'codex-sidebar-history))
+           (stack (codex-sidebar--visit-stack forward))
+           (target (car stack)))
+      (unless target (user-error "No %s thread in history" (if forward "later" "earlier")))
+      (switch-to-buffer target)
+      (set-window-parameter window 'codex-sidebar-history
+                            (if forward
+                                (list (cons (nth 1 history) (car history)) target (cdr stack))
+                              (list (cdr stack) target (cons (nth 1 history) (nth 2 history))))))))
+
+(defun codex-sidebar-back ()
+  "Return to the previously visited open thread in this window."
+  (interactive)
+  (codex-sidebar--visit nil))
+
+(defun codex-sidebar-forward ()
+  "Visit the next thread after going back."
+  (interactive)
+  (codex-sidebar--visit t))
+
+(defun codex-sidebar--history-button (forward)
+  (let ((map (make-sparse-keymap)))
+    (define-key map [tab-line mouse-1]
+                (lambda (event)
+                  (interactive "e")
+                  (select-window (posn-window (event-start event)))
+                  (codex-sidebar--visit forward)))
+    (propertize (if forward " → " " ← ")
+                'keymap map 'mouse-face 'tab-line-highlight
+                'face (if (codex-sidebar--visit-stack forward) 'tab-line-tab 'shadow)
+                'help-echo (if forward "Forward (C-c →)" "Back (C-c ←)"))))
+
 (defun codex-sidebar--tabs ()
   "Return clickable tabs for live Codex sessions in this window."
   (cl-loop for buffer in (codex-sidebar--chat-buffers)
            for n from 1
            for id = (buffer-local-value 'codex-sidebar-thread-id buffer)
-           for thread = (cl-find id codex-sidebar--threads :test #'equal
-                                 :key (lambda (item) (gethash "id" item)))
-           for title = (codex-sidebar--title thread)
+           for profile = (car-safe id)
+           for thread = (cl-find id (codex-sidebar--history profile) :test #'equal
+                                 :key #'codex-sidebar--thread-key)
+           for title = (concat (when profile (concat (car profile) " · "))
+                               (codex-sidebar--title thread))
            for selected = (eq buffer (current-buffer))
            for root = (buffer-local-value 'codex-sidebar-project-root buffer)
            collect `((buffer . ,buffer)
+                     (close . ,(apply-partially #'codex-sidebar-close-tab buffer))
                      (selected . ,selected)
                      (hint . ,(concat title "\n" (or root "")))
                      (name . ,(format " %s%d  %s " (if selected "▸ " "  ") n
@@ -1142,16 +1549,43 @@ Keep the current view on error."
 
 (defun codex-sidebar--format-tab (tab tabs)
   "Show the full thread title and project on hover over TAB in TABS."
-  (propertize (tab-line-tab-name-format-default tab tabs)
-              'help-echo (alist-get 'hint tab)))
+  (let ((text (tab-line-tab-name-format-default tab tabs)))
+    (put-text-property 0 (or (next-single-property-change 0 'keymap text) (length text))
+                       'help-echo (alist-get 'hint tab) text)
+    text))
 
 (defun codex-sidebar--format-tabs ()
   "Use Emacs tab rendering without adding global workspace tabs."
   (let ((tab-line-new-button-show nil)
-        (tab-line-close-button-show nil)
+        (tab-line-close-button-show t)
+        (tab-line-close-modified-button-show nil)
+        (tab-line-close-button
+         (propertize "× " 'keymap tab-line-tab-close-map 'mouse-face 'tab-line-close-highlight
+                     'help-echo "Close terminal, keep thread (C-c w)"))
         (tab-line-tab-name-format-function #'codex-sidebar--format-tab)
         (tab-line-tab-face-functions nil))
-    (tab-line-format)))
+    (append (list (codex-sidebar--history-button nil)
+                  (codex-sidebar--history-button t))
+            (tab-line-format))))
+
+(defun codex-sidebar-close-tab (&optional buffer)
+  "Close BUFFER's terminal, keeping its saved thread and the workspace.
+Default to the current tab.  Honor the terminal's normal kill queries."
+  (interactive)
+  (let* ((target (or buffer (current-buffer)))
+         (tabs (codex-sidebar--chat-buffers))
+         (pos (cl-position target tabs))
+         (window (selected-window))
+         (next (and pos (eq target (window-buffer window))
+                    (or (nth (1+ pos) tabs) (and (> pos 0) (nth (1- pos) tabs))))))
+    (unless pos (user-error "Choose a live Codex tab"))
+    (when (kill-buffer target)
+      (when (and (buffer-live-p next) (window-live-p window))
+        (set-window-buffer window next)
+        (when (eq window (selected-window)) (set-buffer next))
+        (codex-sidebar--remember-tab window))
+      (force-mode-line-update t)
+      (codex-sidebar--render))))
 
 (defun codex-sidebar-next-tab (&optional count)
   "Select the thread COUNT tabs ahead in this window, wrapping at the end."
@@ -1176,7 +1610,8 @@ Keep the current view on error."
                      (nth (1- number) (codex-sidebar--chat-buffers))))
         (switch-to-buffer-obey-display-actions nil))
     (unless buffer (user-error "No thread tab %s" number))
-    (switch-to-buffer buffer)))
+    (switch-to-buffer buffer)
+    (codex-sidebar--remember-tab (selected-window))))
 
 ;;; Terminal input
 
@@ -1238,9 +1673,15 @@ Keep the current view on error."
         quoted
       (concat " " quoted " "))))
 
+(defun codex-sidebar--require-local-attachment ()
+  (when (consp codex-sidebar-thread-id)
+    (user-error "Use a file on the remote host.  Local attachments are not transferred")))
+
 (defun codex-sidebar-attach-file (file)
   "Attach an image or insert a local FILE reference without submitting."
-  (interactive "fCodex file or image: ")
+  (interactive (progn (codex-sidebar--require-local-attachment)
+                      (list (read-file-name "Codex file or image: " nil nil t))))
+  (codex-sidebar--require-local-attachment)
   (codex-sidebar--terminal-input (codex-sidebar--file-input file) t))
 
 (defconst codex-sidebar--mac-pasteboard-script
@@ -1283,6 +1724,7 @@ Return the symbol `image' for a bitmap, a list of local file names, or nil."
   "Paste copied files or ask Codex to attach a clipboard image.
 Leave the prompt in the composer for review."
   (interactive)
+  (codex-sidebar--require-local-attachment)
   (pcase (funcall codex-sidebar-clipboard-function)
     ('image (codex-sidebar--terminal-input "\C-v"))
     ((and (pred consp) files)
@@ -1298,15 +1740,23 @@ Leave the prompt in the composer for review."
 
 (defvar codex-sidebar-terminal-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map (kbd "TAB") #'codex-sidebar-open)
-    (define-key map (kbd "<tab>") #'codex-sidebar-open)
+    (define-key map (kbd "TAB") #'codex-sidebar-send-tab)
+    (define-key map [backtab] #'codex-sidebar-open)
+    (define-key map (kbd "<tab>") #'codex-sidebar-send-tab)
+    (define-key map [S-tab] #'codex-sidebar-open)
     (define-key map (kbd "C-c TAB") #'codex-sidebar-send-tab)
     (define-key map (kbd "C-c <tab>") #'codex-sidebar-send-tab)
     (dotimes (n 9)
       (define-key map (kbd (format "C-c %d" (1+ n))) #'codex-sidebar-select-tab))
+    (define-key map (kbd "C-c <left>") #'codex-sidebar-back)
+    (define-key map (kbd "C-c <right>") #'codex-sidebar-forward)
+    (define-key map (kbd "C-c !") #'codex-sidebar-last-notification)
+    (define-key map (kbd "C-c w") #'codex-sidebar-close-tab)
     (define-key map (kbd "C-c C-v") #'codex-sidebar-attach-clipboard)
     (define-key map (kbd "C-c C-f") #'codex-sidebar-attach-file)
     (define-key map [codex-sidebar-previous] #'codex-sidebar-previous-tab)
+    (define-key map (kbd "M-[") #'codex-sidebar-previous-tab)
+    (define-key map (kbd "M-]") #'codex-sidebar-next-tab)
     (define-key map (kbd "C-]") #'codex-sidebar-next-tab)
     (define-key map (kbd "C-c ]") #'codex-sidebar-next-tab)
     (define-key map (kbd "C-c [") #'codex-sidebar-previous-tab)
@@ -1315,6 +1765,9 @@ Leave the prompt in the composer for review."
 (define-minor-mode codex-sidebar-terminal-mode
   "Show open thread tabs and provide Codex-specific terminal keys."
   :lighter nil
+  (if codex-sidebar-terminal-mode
+      (add-hook 'window-buffer-change-functions #'codex-sidebar--remember-tab nil t)
+    (remove-hook 'window-buffer-change-functions #'codex-sidebar--remember-tab t))
   (cond
    ((and codex-sidebar-terminal-mode (not codex-sidebar--tab-order))
     (setq codex-sidebar--tab-order (cl-incf codex-sidebar--tab-counter)
@@ -1343,10 +1796,18 @@ Keep Meta keys and terminal-frame escape sequences intact."
   ;; Named minor-mode bindings precede terminal passthrough maps regardless
   ;; of whether evil-ghostel was autoloaded before or after the sidebar.
   (evil-define-minor-mode-key '(normal insert) 'codex-sidebar-terminal-mode
+    (kbd "C-c <left>") #'codex-sidebar-back
+    (kbd "C-c <right>") #'codex-sidebar-forward
+    (kbd "C-c !") #'codex-sidebar-last-notification
+    (kbd "C-c w") #'codex-sidebar-close-tab
     [codex-sidebar-previous] #'codex-sidebar-previous-tab
+    (kbd "M-[") #'codex-sidebar-previous-tab
+    (kbd "M-]") #'codex-sidebar-next-tab
     (kbd "C-]") #'codex-sidebar-next-tab
-    (kbd "TAB") #'codex-sidebar-open
-    (kbd "<tab>") #'codex-sidebar-open
+    (kbd "TAB") #'codex-sidebar-send-tab
+    [backtab] #'codex-sidebar-open
+    (kbd "<tab>") #'codex-sidebar-send-tab
+    [S-tab] #'codex-sidebar-open
     (kbd "C-y") #'codex-sidebar-scroll-line-up
     (kbd "C-e") #'codex-sidebar-scroll-line-down
     (kbd "C-u") #'codex-sidebar-scroll-up
@@ -1358,8 +1819,10 @@ Keep Meta keys and terminal-frame escape sequences intact."
 (defun codex-sidebar--terminal-exit (buffer _event)
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (setq codex-sidebar--starting (delete codex-sidebar-project-root codex-sidebar--starting))))
-  (codex-sidebar--schedule-refresh))
+      (let ((profile (car-safe codex-sidebar-thread-id)))
+        (setq codex-sidebar--starting
+              (delete (codex-sidebar--key profile codex-sidebar-project-root) codex-sidebar--starting))
+        (codex-sidebar--schedule-refresh profile)))))
 
 (defun codex-sidebar--terminal-sentinel (process event)
   ;; vterm's sentinel reads buffer-local settings, but can be called with an
@@ -1416,29 +1879,34 @@ counts as a repository, and Projectile's ignored projects are respected."
 
 (defun codex-sidebar--launch (thread root fresh)
   "Display and start THREAD in ROOT, omitting resume for a FRESH thread."
-  (unless (executable-find codex-sidebar-executable)
-    (user-error "Cannot find %s" codex-sidebar-executable))
   (let* ((id (gethash "id" thread))
+         (profile (gethash :remote thread))
+         (endpoint (if profile "unix://" codex-sidebar-remote-endpoint))
          (args (append (unless fresh '("resume")) (list "--cd" root)
-                       (when codex-sidebar-remote-endpoint
-                         (list "--remote" codex-sidebar-remote-endpoint))
-                       codex-sidebar-cli-arguments (unless fresh (list id))))
+                       (when endpoint (list "--remote" endpoint))
+                       (unless profile codex-sidebar-cli-arguments)
+                       (unless fresh (list id))))
+         (command (if profile (codex-sidebar--ssh-command profile args t)
+                    (cons codex-sidebar-executable args)))
          (layout (current-window-configuration))
          (buffer (generate-new-buffer
                   (format "*codex %s %.8s*"
-                          (file-name-nondirectory (directory-file-name root)) id)))
+                          (or (car profile) (file-name-nondirectory (directory-file-name root))) id)))
          started)
     (unwind-protect
         (progn
+          (unless (executable-find (car command))
+            (user-error "Cannot find %s" (car command)))
           ;; Both terminal emulators size the PTY from the displayed window.
           (pop-to-buffer buffer '((display-buffer-use-some-window display-buffer-pop-up-window)))
-          (setq default-directory root)
-          (pcase codex-sidebar-terminal-backend
-            ('ghostel (codex-sidebar--start-ghostel args))
-            ('vterm (codex-sidebar--start-vterm args))
-            (_ (user-error "Unknown Codex terminal backend: %s" codex-sidebar-terminal-backend)))
+          (setq default-directory (if profile (expand-file-name "~/") root))
+          (let ((codex-sidebar-executable (car command)))
+            (pcase codex-sidebar-terminal-backend
+              ('ghostel (codex-sidebar--start-ghostel (cdr command)))
+              ('vterm (codex-sidebar--start-vterm (cdr command)))
+              (_ (user-error "Unknown Codex terminal backend: %s" codex-sidebar-terminal-backend))))
           ;; The server may have assigned a real ID while the terminal started.
-          (setq-local codex-sidebar-thread-id (gethash "id" thread)
+          (setq-local codex-sidebar-thread-id (codex-sidebar--thread-key thread)
                       codex-sidebar-project-root root)
           (add-hook 'kill-buffer-hook #'codex-sidebar--forget-terminal nil t)
           (puthash codex-sidebar-thread-id buffer codex-sidebar--terminals)
@@ -1455,48 +1923,65 @@ counts as a repository, and Projectile's ignored projects are respected."
 (defun codex-sidebar--open-thread (thread &optional fresh)
   "Show THREAD's live terminal, or open it with the configured backend.
 If FRESH, start a new thread."
-  (let* ((id (codex-sidebar--get thread "id"))
+  (let* ((id (codex-sidebar--thread-key thread))
+         (profile (gethash :remote thread))
          (root (codex-sidebar--thread-root thread))
          (existing (codex-sidebar--live-buffer id)))
     (if existing
         (pop-to-buffer existing '((display-buffer-use-some-window display-buffer-pop-up-window)))
-      (unless (and root (file-directory-p root))
-        (user-error "Thread directory no longer exists: %s" root))
+      (if profile
+          (progn
+            (unless (and (member profile codex-sidebar-remotes) (codex-sidebar--ssh-ready-p profile))
+              (user-error "Connect to %s first" (car profile)))
+            (codex-sidebar--check-remote-root root))
+        (unless (and root (file-directory-p root))
+          (user-error "Thread directory no longer exists: %s" root)))
       (when-let* ((old (gethash id codex-sidebar--terminals)))
         (when (buffer-live-p old) (kill-buffer old)))
       (codex-sidebar--launch thread root fresh))
-    (run-hook-with-args 'codex-sidebar-project-open-hook root)
+    (codex-sidebar--remember-tab (selected-window))
+    (unless profile (run-hook-with-args 'codex-sidebar-project-open-hook root))
     (codex-sidebar--render)))
 
-(defun codex-sidebar-new-chat (&optional root)
-  "Start a fresh CLI thread in ROOT, then adopt its app-server thread ID."
+(defun codex-sidebar--check-remote-root (root)
+  (unless (and (stringp root) (string-prefix-p "/" root)
+               (not (string-match-p "[[:cntrl:]]" root)))
+    (user-error "Choose an absolute remote directory")))
+
+(defun codex-sidebar-new-chat (&optional root profile)
+  "Start a new CLI thread in ROOT, optionally on SSH PROFILE."
   (interactive)
-  (setq root (or root codex-sidebar--selected))
-  (unless (and root (file-directory-p root)) (user-error "Select an existing project first"))
-  (setq root (codex-sidebar--directory root))
-  (when (member root codex-sidebar--starting) (user-error "Codex is still starting for this project"))
-  (push root codex-sidebar--starting)
-  (codex-sidebar--request
-   ;; Ensure our subscription is initialized before the CLI announces its thread.
-   "thread/loaded/list" (make-hash-table :test #'equal)
-   (lambda (_result)
-     (let ((thread (make-hash-table :test #'equal)))
-       (puthash "cwd" root thread)
-       (puthash "createdAt" (floor (float-time)) thread)
-       (puthash "id" (format "pending:%s:%s" (float-time) (cl-incf codex-sidebar--sequence)) thread)
-       (push thread codex-sidebar--drafts)
-       (push thread codex-sidebar--threads)
-       (condition-case err
-           (codex-sidebar--open-thread thread t)
-         ((error quit)
-          (unless (codex-sidebar--live-buffer (gethash "id" thread))
-            (setq codex-sidebar--starting (delete root codex-sidebar--starting)
-                  codex-sidebar--drafts (delq thread codex-sidebar--drafts)
-                  codex-sidebar--threads (delq thread codex-sidebar--threads)))
-          (signal (car err) (cdr err))))))
-   (lambda (error-text)
-     (setq codex-sidebar--starting (delete root codex-sidebar--starting))
-     (codex-sidebar--error error-text))))
+  (if profile
+      (codex-sidebar--check-remote-root root)
+    (setq root (or root codex-sidebar--selected))
+    (unless (and root (file-directory-p root)) (user-error "Select an existing project first"))
+    (setq root (codex-sidebar--directory root)))
+  (let ((key (codex-sidebar--key profile root)))
+    (when (member key codex-sidebar--starting) (user-error "Codex is still starting for this project"))
+    (push key codex-sidebar--starting)
+    (codex-sidebar--request-for
+     profile
+     ;; Ensure our subscription is initialized before the CLI announces its thread.
+     "thread/loaded/list" (make-hash-table :test #'equal)
+     (lambda (_result)
+       (let ((thread (make-hash-table :test #'equal)))
+         (when profile (puthash :remote profile thread))
+         (puthash "cwd" root thread)
+         (puthash "createdAt" (floor (float-time)) thread)
+         (puthash "id" (format "pending:%s:%s" (float-time) (cl-incf codex-sidebar--sequence)) thread)
+         (push thread codex-sidebar--drafts)
+         (codex-sidebar--set-history profile (cons thread (codex-sidebar--history profile)))
+         (condition-case err
+             (codex-sidebar--open-thread thread t)
+           ((error quit)
+            (unless (codex-sidebar--live-buffer (codex-sidebar--thread-key thread))
+              (setq codex-sidebar--starting (delete key codex-sidebar--starting)
+                    codex-sidebar--drafts (delq thread codex-sidebar--drafts))
+              (codex-sidebar--set-history profile (delq thread (codex-sidebar--history profile))))
+            (signal (car err) (cdr err))))))
+     (lambda (error-text)
+       (setq codex-sidebar--starting (delete key codex-sidebar--starting))
+       (if profile (codex-sidebar--ssh-error profile error-text) (codex-sidebar--error error-text))))))
 
 (defun codex-sidebar--read-chat (show-ids)
   "Offer thread titles and directories in history order, with IDs if SHOW-IDS."
@@ -1505,12 +1990,14 @@ If FRESH, start a new thread."
          (candidates
           (mapcar (lambda (thread)
                     (let* ((root (codex-sidebar--thread-root thread))
+                           (profile (gethash :remote thread))
                            (label (format "%s  [%s]" (codex-sidebar--title thread)
-                                          (if root (abbreviate-file-name root)
-                                            "unknown directory"))))
+                                          (if profile (concat (car profile) " · " root)
+                                            (if root (abbreviate-file-name root)
+                                              "unknown directory")))))
                       (cl-incf (gethash label counts 0))
                       (cons label thread)))
-                  codex-sidebar--threads))
+                  (codex-sidebar--all-threads)))
          (completion-extra-properties '(:display-sort-function identity
                                         :cycle-sort-function identity)))
     (dolist (pair candidates)
@@ -1527,7 +2014,7 @@ If FRESH, start a new thread."
   "Find a thread by title or project, even before opening the sidebar.
 With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
   (interactive "P")
-  (if codex-sidebar--threads
+  (if (codex-sidebar--all-threads)
       (codex-sidebar--read-chat show-ids)
     (let ((window (selected-window))
           (buffer (window-buffer)))
@@ -1543,31 +2030,110 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
                                    (not (active-minibuffer-window)))
                           (codex-sidebar--read-chat show-ids)))))))))
 
-(defun codex-sidebar-rename-chat ()
-  "Rename the saved thread on the current line."
-  (interactive)
+(defvar codex-sidebar--last-archive nil
+  "Last successfully archived thread, for one-step undo.")
+
+(defun codex-sidebar--saved-thread ()
   (let* ((thread (plist-get (codex-sidebar--entry) :thread))
          (id (codex-sidebar--get thread "id")))
     (unless id (user-error "Choose a thread"))
-    (let ((name (read-string "Thread title: " (codex-sidebar--title thread))))
-      (when (string-empty-p (string-trim name)) (user-error "Title cannot be empty"))
-      (codex-sidebar--request "thread/name/set" `((threadId . ,id) (name . ,name))
-                             (lambda (_result) (puthash "name" name thread) (codex-sidebar--render))))))
+    (when (or (string-prefix-p "pending:" id) (memq thread codex-sidebar--drafts))
+      (user-error "Send the first message before changing this thread"))
+    thread))
+
+(defun codex-sidebar--pin-section (profile callback &optional cursor)
+  "Find the server's Pinned section, creating it only after the last page."
+  (codex-sidebar--request-for profile
+   "threadSection/list" `((cursor . ,cursor) (limit . 100))
+   (lambda (result)
+     (let ((section (cl-find "Pinned" (gethash "data" result)
+                             :key (lambda (item) (gethash "name" item)) :test #'equal))
+           (next (gethash "nextCursor" result)))
+       (cond (section (funcall callback section))
+             (next (codex-sidebar--pin-section profile callback next))
+             (t (codex-sidebar--request-for profile
+                 "threadSection/create" '((name . "Pinned"))
+                 (lambda (reply) (funcall callback (gethash "section" reply))))))))))
+
+(defun codex-sidebar-toggle-pin ()
+  "Move the selected thread into or out of the server's Pinned section."
+  (interactive)
+  (let* ((thread (codex-sidebar--saved-thread))
+         (id (gethash "id" thread))
+         (old (codex-sidebar--get (gethash "section" thread) "name"))
+         (unpin (codex-sidebar--pinned-p thread))
+         (move (lambda (section)
+                 (let ((target (codex-sidebar--get section "id")))
+                   (unless (or target unpin) (user-error "Missing Pinned section ID"))
+                   (codex-sidebar--request-for (gethash :remote thread)
+                    "thread/section/move" `((threadId . ,id) (sectionId . ,target))
+                    (lambda (_reply)
+                      (puthash "section" section thread)
+                      (codex-sidebar--refresh-for (gethash :remote thread))))))))
+    (cond (unpin (funcall move nil))
+          ((or (not old) (yes-or-no-p (format "Move from %s to Pinned? " old)))
+           (codex-sidebar--pin-section (gethash :remote thread) move)))))
+
+(defun codex-sidebar-rename-chat ()
+  "Rename the saved thread on the current line."
+  (interactive)
+  (let* ((thread (codex-sidebar--saved-thread))
+         (name (string-trim (read-string "Thread title: " (codex-sidebar--title thread)))))
+    (when (string-empty-p name) (user-error "Title cannot be empty"))
+    (codex-sidebar--request-for (gethash :remote thread)
+     "thread/name/set" `((threadId . ,(gethash "id" thread)) (name . ,name))
+     (lambda (_result) (puthash "name" name thread) (codex-sidebar--render)))))
 
 (defun codex-sidebar-archive-chat ()
-  "Archive the thread on the current line, asking first."
+  "Archive the selected thread after confirmation."
   (interactive)
-  (let* ((thread (plist-get (codex-sidebar--entry) :thread)) (id (codex-sidebar--get thread "id")))
-    (unless id (user-error "Choose a thread"))
-    (when (codex-sidebar--live-buffer id) (user-error "Close this thread's terminal before archiving"))
+  (let ((thread (codex-sidebar--saved-thread)))
+    (when (codex-sidebar--live-buffer (codex-sidebar--thread-key thread))
+      (user-error "Close this thread's terminal before archiving"))
+    (when (memq (codex-sidebar--activity thread) '(working approval input))
+      (user-error "Wait for the current turn to finish before archiving"))
     (when (yes-or-no-p (format "Archive %s? " (codex-sidebar--title thread)))
-      (if (cl-find id codex-sidebar--drafts :key (lambda (draft) (gethash "id" draft)) :test #'equal)
-          (progn
-            (setq codex-sidebar--drafts
-                  (cl-remove id codex-sidebar--drafts :key (lambda (draft) (gethash "id" draft)) :test #'equal))
-            (codex-sidebar-refresh))
-        (codex-sidebar--request "thread/archive" `((threadId . ,id))
-                               (lambda (_result) (codex-sidebar-refresh)))))))
+      (codex-sidebar--request-for (gethash :remote thread)
+       "thread/archive" `((threadId . ,(gethash "id" thread)))
+       (lambda (_result)
+         (setq codex-sidebar--last-archive thread)
+         (codex-sidebar--refresh-for (gethash :remote thread))
+         (message "Archived thread. Press u in the sidebar to restore it."))))))
+
+(defun codex-sidebar-undo-archive ()
+  "Restore the last thread archived from this sidebar."
+  (interactive)
+  (let ((thread codex-sidebar--last-archive))
+    (unless thread (user-error "No recent archive to undo"))
+    (codex-sidebar--request-for (gethash :remote thread)
+     "thread/unarchive" `((threadId . ,(gethash "id" thread)))
+     (lambda (_result)
+       (when (eq thread codex-sidebar--last-archive)
+         (setq codex-sidebar--last-archive nil))
+       (codex-sidebar--refresh-for (gethash :remote thread))
+       (message "Restored %s" (codex-sidebar--title thread))))))
+
+(defun codex-sidebar-help ()
+  "Show the sidebar controls."
+  (interactive)
+  (with-help-window "*Codex sidebar keys*"
+    (princ "Thread navigation\n\n")
+    (princ "Shift-Tab   Switch between the sidebar and the originating panel\n")
+    (princ "M-[ / M-]   Previous / next tab (also C-[ / C-])\n")
+    (princ "C-c ← / →   Back / forward through visited thread tabs\n")
+    (princ "! / C-c !   Last notification from sidebar / terminal\n")
+    (princ "C-c w or ×  Close a terminal tab, keeping the saved thread\n")
+    (princ "Tab         Fold or expand here, send Tab inside the terminal\n")
+    (princ "Enter       Open or expand the selected row\n")
+    (princ "n / P       New thread / choose a local project\n")
+    (princ "/           Search\ns           Change sort order\n")
+    (princ "p           Pin or unpin\n")
+    (princ "e or r      Edit title\n")
+    (princ "d or a      Archive after confirmation\n")
+    (princ "u           Restore last archive\n")
+    (princ "gr or g     Refresh (Evil or plain Emacs)\n")
+    (princ "Enter / x   Connect / disconnect remote metadata on a host row\n")
+    (princ "q           Hide sidebar\n")))
 
 (defvar codex-sidebar-mode-map
   (let ((map (make-sparse-keymap)))
@@ -1580,7 +2146,14 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (define-key map (kbd "s") #'codex-sidebar-toggle-sort)
     (define-key map (kbd "<tab>") #'codex-sidebar-toggle-project)
     (define-key map (kbd "g") #'codex-sidebar-refresh)
-    (define-key map (kbd "p") #'codex-sidebar-select-project)
+    (define-key map (kbd "!") #'codex-sidebar-last-notification)
+    (define-key map (kbd "x") #'codex-sidebar-disconnect)
+    (define-key map (kbd "p") #'codex-sidebar-toggle-pin)
+    (define-key map (kbd "P") #'codex-sidebar-select-project)
+    (define-key map (kbd "e") #'codex-sidebar-rename-chat)
+    (define-key map (kbd "d") #'codex-sidebar-archive-chat)
+    (define-key map (kbd "u") #'codex-sidebar-undo-archive)
+    (define-key map (kbd "?") #'codex-sidebar-help)
     (define-key map (kbd "/") #'codex-sidebar-search)
     (define-key map (kbd "r") #'codex-sidebar-rename-chat)
     (define-key map (kbd "a") #'codex-sidebar-archive-chat)
@@ -1611,7 +2184,14 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (kbd "<tab>") #'codex-sidebar-toggle-project
     "n" #'codex-sidebar-compose
     "s" #'codex-sidebar-toggle-sort
-    "p" #'codex-sidebar-select-project
+    "!" #'codex-sidebar-last-notification
+    "x" #'codex-sidebar-disconnect
+    "p" #'codex-sidebar-toggle-pin
+    "P" #'codex-sidebar-select-project
+    "e" #'codex-sidebar-rename-chat
+    "d" #'codex-sidebar-archive-chat
+    "u" #'codex-sidebar-undo-archive
+    "?" #'codex-sidebar-help
     "/" #'codex-sidebar-search
     "r" #'codex-sidebar-rename-chat
     "a" #'codex-sidebar-archive-chat))
