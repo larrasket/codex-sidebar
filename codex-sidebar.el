@@ -1,7 +1,7 @@
 ;;; codex-sidebar.el --- Project and chat navigation for Codex CLI -*- lexical-binding: t; -*-
 
 ;; Author: Florian Margaine
-;; Version: 0.3.0
+;; Version: 0.4.0
 ;; Package-Requires: ((emacs "29.1") (projectile "2.8.0"))
 ;; Keywords: tools, terminals
 
@@ -59,10 +59,16 @@ Install the selected package and its native module separately."
   :type '(choice (const nil) string))
 (defcustom codex-sidebar-width 42 "Sidebar width in columns." :type 'integer)
 (defcustom codex-sidebar-history-limit 500 "Maximum recent chats to fetch." :type 'integer)
-(defcustom codex-sidebar-recent-count 15 "Chats shown in the Recent section." :type 'integer)
+(defcustom codex-sidebar-refresh-interval 5
+  "Seconds between metadata checks while visible.  Zero disables checks."
+  :type 'natnum)
+(defcustom codex-sidebar-project-chat-count 6
+  "Number of chats to show before the Show more action in a project."
+  :type 'natnum)
+(defcustom codex-sidebar-recent-count 12 "Chats shown in the Recent section." :type 'integer)
 (defcustom codex-sidebar-request-timeout 30 "RPC timeout in seconds." :type 'number)
 (defcustom codex-sidebar-state-file (locate-user-emacs-file "codex-sidebar-state.eld")
-  "File holding selected/temporary projects and expanded groups, not chat history."
+  "File holding chosen folders, sort order and folded groups."
   :type 'file)
 (defcustom codex-sidebar-project-open-hook '(codex-sidebar-register-project)
   "Hook run after opening a new, resumed, or already running chat.
@@ -84,6 +90,11 @@ By default, register its Git repository in Projectile's known projects."
 (defvar codex-sidebar--starting nil)
 (defvar codex-sidebar--terminals (make-hash-table :test #'equal))
 (defvar codex-sidebar--projects nil)
+(defvar codex-sidebar--catalog nil)
+(defvar codex-sidebar--catalog-generation 0)
+(defvar codex-sidebar--collapsed nil)
+(defvar codex-sidebar--sort 'priority)
+(defvar codex-sidebar--poll-timer nil)
 (defvar codex-sidebar--selected nil)
 (defvar codex-sidebar--expanded nil)
 (defvar codex-sidebar--state-loaded nil)
@@ -93,6 +104,8 @@ By default, register its Git repository in Projectile's known projects."
 (defvar codex-sidebar--refresh-timer nil)
 (defvar codex-sidebar--render-timer nil)
 (defvar codex-sidebar--last-refresh 0)
+(defvar-local codex-sidebar--full-projects nil)
+(defvar-local codex-sidebar--reveal-id nil)
 (defvar-local codex-sidebar-thread-id nil)
 (defvar-local codex-sidebar-project-root nil)
 
@@ -142,6 +155,9 @@ By default, register its Git repository in Projectile's known projects."
                                       (file-name-absolute-p (plist-get p :root))
                                       (stringp (plist-get p :name))))
                      (plist-get state :projects))
+                    codex-sidebar--collapsed (seq-intersection (plist-get state :collapsed)
+                                                               '(pinned recents projects))
+                    codex-sidebar--sort (if (eq (plist-get state :sort) 'recent) 'recent 'priority)
                     codex-sidebar--expanded (cl-remove-if-not #'stringp (plist-get state :expanded)))))
         (error (display-warning 'codex-sidebar (error-message-string err)))))))
 
@@ -153,7 +169,8 @@ By default, register its Git repository in Projectile's known projects."
           (with-temp-file temporary
             (let ((print-length nil) (print-level nil))
               (prin1 (list :version 1 :projects codex-sidebar--projects
-                           :expanded codex-sidebar--expanded) (current-buffer))))
+                           :expanded codex-sidebar--expanded :collapsed codex-sidebar--collapsed
+                           :sort codex-sidebar--sort) (current-buffer))))
           (set-file-modes temporary #o600)
           (rename-file temporary codex-sidebar-state-file t))
       (when (file-exists-p temporary) (delete-file temporary)))))
@@ -274,8 +291,14 @@ By default, register its Git repository in Projectile's known projects."
         (if-let* ((failure (codex-sidebar--get message-object "error")))
             (funcall (nth 1 pending) (or (codex-sidebar--get failure "message") "RPC error"))
           (funcall (car pending) (codex-sidebar--get message-object "result")))))
+     ((equal (gethash "method" message-object) "project/changed")
+      (codex-sidebar--fetch-projects))
+     ((member (gethash "method" message-object)
+              '("thread/status/changed" "thread/readState/changed" "thread/settings/updated"))
+      (codex-sidebar--update-thread (gethash "method" message-object) (gethash "params" message-object)))
      ((member (codex-sidebar--get message-object "method")
-              '("thread/started" "thread/archived" "thread/name/updated"))
+              '("thread/started" "thread/archived" "thread/name/updated"
+                "thread/section/changed" "thread/project/updated" "turn/completed" "turn/started"))
       (when (equal (codex-sidebar--get message-object "method") "thread/started")
         (codex-sidebar--adopt-thread
          (codex-sidebar--get (codex-sidebar--get message-object "params") "thread")))
@@ -371,10 +394,12 @@ By default, register its Git repository in Projectile's known projects."
 (defun codex-sidebar--initialize ()
     (codex-sidebar--rpc-now
      "initialize" '((clientInfo . ((name . "codex_sidebar")
-                                   (title . "Emacs Codex Sidebar") (version . "0.2.0"))))
+                                   (title . "Emacs Codex Sidebar") (version . "0.4.0")))
+                     (capabilities . ((experimentalApi . t))))
      (lambda (_result)
        (codex-sidebar--send '((method . "initialized")))
        (setq codex-sidebar--ready t)
+       (codex-sidebar--fetch-projects)
        (let ((queue codex-sidebar--queue))
          (setq codex-sidebar--queue nil)
          (dolist (request queue) (apply #'codex-sidebar--rpc-now request))))
@@ -396,10 +421,82 @@ By default, register its Git repository in Projectile's known projects."
          (funcall (nth 3 request) (error-message-string err))
          (signal (car err) (cdr err)))))))
 
+(defun codex-sidebar--local-project (directory)
+  "Build a project for a local DIRECTORY, preserving the chosen folder."
+  (let ((root (codex-sidebar--directory directory)))
+    (list :root root :name (if (equal root "/") root (file-name-nondirectory (directory-file-name root))))))
+
+(defun codex-sidebar--server-project (data)
+  "Read an app-server project, keeping all its usable local folders."
+  (let* ((paths (mapcar (lambda (r) (codex-sidebar--get r "path"))
+                        (codex-sidebar--get data "roots")))
+         (roots (delete-dups
+                 (cl-loop for path in paths
+                          when (and (stringp path) (file-name-absolute-p path)
+                                    (not (file-remote-p path)) (file-directory-p path))
+                          collect (codex-sidebar--directory path)))))
+    (when roots
+      (list :root (car roots) :roots roots :id (gethash "id" data)
+            :name (or (gethash "name" data) (plist-get (codex-sidebar--local-project (car roots)) :name))))))
+
+(defun codex-sidebar--fetch-projects (&optional cursor accumulated generation)
+  "Read Codex projects in their saved order.  Older servers can omit this API."
+  (let ((token (or generation (cl-incf codex-sidebar--catalog-generation))))
+    (codex-sidebar--request
+     "project/list" `((limit . 100) (cursor . ,cursor) (sortKey . "position"))
+     (lambda (result)
+       (when (= token codex-sidebar--catalog-generation)
+         (let ((items (append accumulated (gethash "data" result)))
+               (next (gethash "nextCursor" result)))
+           (if next
+               (codex-sidebar--fetch-projects next items token)
+             (let ((codex-sidebar--directory-cache (make-hash-table :test #'equal)))
+               (setq codex-sidebar--catalog (delq nil (mapcar #'codex-sidebar--server-project items))))
+             (codex-sidebar--schedule-render)))))
+     #'ignore)))
+
+(defun codex-sidebar--update-thread (method params)
+  "Apply a metadata notification without opening or resuming a thread."
+  (let* ((id (codex-sidebar--get params "threadId"))
+         (thread (and id (cl-find id codex-sidebar--threads :test #'equal
+                                  :key (lambda (item) (gethash "id" item))))))
+    (when thread
+      (pcase method
+        ("thread/status/changed" (puthash "status" (gethash "status" params) thread))
+        ("thread/readState/changed" (puthash "readState" (gethash "readState" params) thread))
+        ("thread/settings/updated"
+         (when-let* ((model (codex-sidebar--get (gethash "threadSettings" params) "model")))
+           (puthash "model" model thread))))
+      (codex-sidebar--schedule-render))))
+
+(defun codex-sidebar--poll ()
+  "Catch activity in other clients while the sidebar is on screen."
+  (when (and (get-buffer "*Codex*") (get-buffer-window "*Codex*" 'visible)
+             codex-sidebar--ready (not codex-sidebar--refreshing)
+             (not (active-minibuffer-window))
+             (> codex-sidebar-refresh-interval 0)
+             (>= (- (float-time) codex-sidebar--last-refresh)
+                 (1- codex-sidebar-refresh-interval)))
+    (codex-sidebar-refresh)))
+
+(defun codex-sidebar--stop-poll ()
+  (when (timerp codex-sidebar--poll-timer)
+    (cancel-timer codex-sidebar--poll-timer))
+  (setq codex-sidebar--poll-timer nil))
+
+(defun codex-sidebar--start-poll ()
+  (when (and (> codex-sidebar-refresh-interval 0) (not (timerp codex-sidebar--poll-timer)))
+    (setq codex-sidebar--poll-timer
+          (run-at-time codex-sidebar-refresh-interval codex-sidebar-refresh-interval
+                       #'codex-sidebar--poll))
+    (add-hook 'kill-buffer-hook #'codex-sidebar--stop-poll nil t)))
+
 (defun codex-sidebar-refresh (&optional on-ready)
   "Refresh saved chats, then call ON-READY on success.
 Keep the current view on error."
   (interactive)
+  (when (and (called-interactively-p 'interactive) codex-sidebar--ready)
+    (codex-sidebar--fetch-projects))
   (setq codex-sidebar--refreshing t codex-sidebar--status "Loading history…"
         codex-sidebar--last-refresh (float-time))
   (let ((generation (cl-incf codex-sidebar--generation)))
@@ -414,6 +511,9 @@ Keep the current view on error."
      (modelProviders . []) (useStateDbOnly . t))
    (lambda (result)
      (when (= generation codex-sidebar--generation)
+       (when-let* ((states (codex-sidebar--get result "readStates")))
+         (dolist (thread (gethash "data" result))
+           (puthash "readState" (gethash (gethash "id" thread) states) thread)))
        (let ((threads (append accumulated (codex-sidebar--get result "data")))
              (next (codex-sidebar--get result "nextCursor")))
          (if (and next (< (length threads) codex-sidebar-history-limit))
@@ -475,55 +575,213 @@ Keep the current view on error."
     (and (buffer-live-p buffer) (process-live-p (get-buffer-process buffer)) buffer)))
 
 (defun codex-sidebar--row (text entry &optional face)
-  (insert (propertize (concat text "\n") 'codex-sidebar-entry entry
-                      'mouse-face 'highlight 'face face
-                      'help-echo (or (plist-get entry :root) text))))
+  (let ((start (point)))
+    (insert text "\n")
+    (when face (add-face-text-property start (point) face t))
+    (add-text-properties
+     start (point) (list 'codex-sidebar-entry entry 'mouse-face 'highlight
+                         'help-echo (or (plist-get entry :help) (plist-get entry :root) text)))))
 
-(defun codex-sidebar--thread-row (thread &optional indent)
-  (let* ((id (codex-sidebar--get thread "id")) (live (codex-sidebar--live-buffer id))
-         (title (codex-sidebar--title thread)))
+(defun codex-sidebar--activity (thread)
+  "Distinguish the server's active turn from an open terminal."
+  (let* ((status (gethash "status" thread))
+         (flags (codex-sidebar--get status "activeFlags")))
+    (pcase (codex-sidebar--get status "type")
+      ("active" (cond ((member "waitingOnApproval" flags) 'approval)
+                      ((member "waitingOnUserInput" flags) 'input)
+                      (t 'working)))
+      ("systemError" 'error)
+      (_ (if (codex-sidebar--get (gethash "readState" thread) "firstUnread")
+             'unread 'idle)))))
+
+(defun codex-sidebar--priority (thread)
+  (if (eq codex-sidebar--sort 'recent) 0
+    (pcase (codex-sidebar--activity thread)
+      ((or 'approval 'input 'error) 0)
+      ('unread 1) ('working 2) (_ 3))))
+
+(defun codex-sidebar--recency (thread)
+  (or (gethash "recencyAt" thread) (gethash "updatedAt" thread)
+      (gethash "createdAt" thread) 0))
+
+(defun codex-sidebar--sorted-threads ()
+  "Sort a copy so the chat picker and server pagination keep their order."
+  (cl-stable-sort (copy-sequence codex-sidebar--threads)
+                  (lambda (a b)
+                    (let ((x (codex-sidebar--priority a)) (y (codex-sidebar--priority b)))
+                      (if (= x y) (> (codex-sidebar--recency a) (codex-sidebar--recency b))
+                        (< x y))))))
+
+(defun codex-sidebar--pinned-p (thread)
+  (equal "Pinned" (codex-sidebar--get (gethash "section" thread) "name")))
+
+(defun codex-sidebar--time-label (thread)
+  (let* ((time (codex-sidebar--recency thread))
+         (age (max 0 (floor (- (float-time) time)))))
+    (cond ((zerop time) "")
+          ((< age 60) "now")
+          ((< age 3600) (format "%dm" (/ age 60)))
+          ((< age 86400) (format "%dh" (/ age 3600)))
+          ((< age 604800) (format "%dd" (/ age 86400)))
+          (t (format-time-string "%b %e" (seconds-to-time time))))))
+
+(defun codex-sidebar--columns (left right)
+  "Keep status visible even when the chat title is long."
+  (let* ((window (get-buffer-window (current-buffer) t))
+         (width (1- (if window (window-body-width window) codex-sidebar-width)))
+         (space (max 1 (- width (string-width right) 1)))
+         (name (truncate-string-to-width left space nil nil "…")))
+    (concat name (make-string (max 1 (- width (string-width name) (string-width right))) ?\s)
+            right)))
+
+(defun codex-sidebar--thread-row (thread group)
+  (let* ((id (gethash "id" thread))
+         (root (codex-sidebar--thread-root thread))
+         (model (gethash "model" thread))
+         (title (codex-sidebar--title thread))
+         (state (codex-sidebar--activity thread))
+         (live (codex-sidebar--live-buffer id))
+         (face (pcase state
+                 ((or 'approval 'input) 'warning) ('error 'error)
+                 ('working 'codex-sidebar-live-face) ('unread 'font-lock-keyword-face)
+                 (_ (if live 'font-lock-function-name-face 'shadow))))
+         (icon (pcase state
+                 ((or 'approval 'input 'error) "!") ('working "●") ('unread "◆")
+                 (_ (if live "○" "·"))))
+         (badge (pcase state
+                  ('approval "Approval") ('input "Reply") ('error "Error")
+                  ('working (or model "Working")) (_ (codex-sidebar--time-label thread)))))
     (codex-sidebar--row
-     (format "%s%s %s" (or indent "  ") (if live "●" "·") title)
-     (list :kind 'thread :id id :thread thread :root (codex-sidebar--thread-root thread))
-     (and live 'codex-sidebar-live-face))))
+     (codex-sidebar--columns
+      (concat (if (symbolp group) "  " "    ") (propertize icon 'face face) " "
+              (if (eq state 'unread) (propertize title 'face 'bold) title))
+      (propertize badge 'face face))
+     (list :kind 'thread :group group :id id :thread thread :root root
+           :help (string-join (delq nil (list title root model (symbol-name state)
+                                              (and live "Terminal open"))) "\n")))))
 
-(defun codex-sidebar--all-projects ()
-  (let ((projects (copy-sequence codex-sidebar--projects)))
-    (dolist (root (delete-dups (append projectile-known-projects
-                                     (mapcar #'codex-sidebar--thread-root codex-sidebar--threads))))
-      (when (and (stringp root) (not (file-remote-p root)) (file-directory-p root))
-        (let ((directory (codex-sidebar--directory root)))
-          (unless (cl-find directory projects :key (lambda (p) (plist-get p :root)) :test #'equal)
-            (push (list :root directory :name (file-name-nondirectory (directory-file-name directory))) projects)))))
-    (sort projects (lambda (a b)
-                     (if (equal (plist-get a :root) codex-sidebar--selected) t
-                       (and (not (equal (plist-get b :root) codex-sidebar--selected))
-                            (string-lessp (plist-get a :root) (plist-get b :root))))))))
+(defun codex-sidebar--project-for (thread projects)
+  "Prefer assigned project ID, then the most specific containing root."
+  (let ((id (gethash "projectId" thread)) (cwd (codex-sidebar--thread-root thread))
+        best (size 0))
+    (or (and id (cl-find id projects :key (lambda (p) (plist-get p :id)) :test #'equal))
+        (when cwd
+          (dolist (project projects)
+            (dolist (path (or (plist-get project :roots) (list (plist-get project :root))))
+              (when (and (> (length path) size) (string-prefix-p path cwd))
+                (setq best project size (length path)))))
+          best))))
+
+(defun codex-sidebar--all-projects (&optional sidebar)
+  "Keep app order.  Offer additional local folders in the picker."
+  (let* ((catalog codex-sidebar--catalog)
+         (projects (copy-sequence catalog))
+         (seen (make-hash-table :test #'equal))
+         (folders (unless (and sidebar catalog)
+                    (append (mapcar #'codex-sidebar--thread-root codex-sidebar--threads)
+                            (unless sidebar projectile-known-projects)))))
+    (dolist (p projects)
+      (dolist (root (plist-get p :roots)) (puthash root t seen)))
+    (dolist (p codex-sidebar--projects)
+      (let ((root (plist-get p :root)))
+        (when (and (or (null catalog) (plist-get p :chosen))
+                   (not (gethash root seen)) (not (file-remote-p root)) (file-directory-p root))
+          (puthash root t seen)
+          (setq projects (nconc projects (list p))))))
+    (dolist (dir (delete-dups folders))
+      (when (and (stringp dir) (not (file-remote-p dir)) (file-directory-p dir))
+        (let ((root (codex-sidebar--directory dir)))
+          (unless (gethash root seen)
+            (puthash root t seen)
+            (setq projects (nconc projects (list (codex-sidebar--local-project root))))))))
+    projects))
 
 (defun codex-sidebar--entry () (get-text-property (line-beginning-position) 'codex-sidebar-entry))
 (defun codex-sidebar--entry-key (entry)
-  (cons (plist-get entry :kind) (or (plist-get entry :id) (plist-get entry :root))))
+  (list (plist-get entry :kind) (plist-get entry :group)
+        (or (plist-get entry :id) (plist-get entry :root))))
 
-(defun codex-sidebar--project-rows (project)
-  (let* ((root (plist-get project :root))
-         (expanded (member root codex-sidebar--expanded))
-         (selected (equal root codex-sidebar--selected)))
+(defun codex-sidebar--section (id title count)
+  (let ((open (not (memq id codex-sidebar--collapsed))))
     (codex-sidebar--row
-     (format "%s %s%s%s" (if expanded "▾" "▸") (if selected "▶ " "")
-             (plist-get project :name) (if (plist-get project :temporary) " [temporary]" ""))
-     (list :kind 'project :root root :project project) 'codex-sidebar-project-face)
+     (codex-sidebar--columns (concat (if open "▾ " "▸ ") title)
+                             (propertize (number-to-string count) 'face 'shadow))
+     (list :kind 'section :id id :help "Click or press TAB to fold or expand") 'bold)
+    open))
+
+(defun codex-sidebar--project-rows (project threads)
+  (let* ((root (plist-get project :root))
+         (expanded (member root codex-sidebar--expanded)))
+    (codex-sidebar--row
+     (codex-sidebar--columns
+      (concat (if expanded "  ▾ " "  ▸ ") (plist-get project :name))
+      (propertize (number-to-string (length threads)) 'face 'shadow))
+     (list :kind 'project :root root :project project :group 'projects
+           :help (string-join (or (plist-get project :roots) (list root)) "\n"))
+     'codex-sidebar-project-face)
     (when expanded
-      (codex-sidebar--row "    + New chat" (list :kind 'new :root root))
-      (dolist (thread codex-sidebar--threads)
-        (when (equal root (codex-sidebar--thread-root thread))
-          (codex-sidebar--thread-row thread "    "))))))
+      (codex-sidebar--row "    + New chat" (list :kind 'new :root root :project project :group root)
+                          'font-lock-function-name-face)
+      (let* ((full (member root codex-sidebar--full-projects))
+             (extra (- (length threads) codex-sidebar-project-chat-count)))
+        (dolist (thread (if full threads (seq-take threads codex-sidebar-project-chat-count)))
+          (codex-sidebar--thread-row thread root))
+        (when (> extra 0)
+          (codex-sidebar--row (if full "    Show less" (format "    Show %d more…" extra))
+                              (list :kind 'more :root root :group root) 'shadow))))))
+
+(defun codex-sidebar--contents (projects)
+  (let* ((threads (codex-sidebar--sorted-threads))
+         (pinned (seq-filter #'codex-sidebar--pinned-p threads))
+         (recent (seq-remove #'codex-sidebar--pinned-p threads))
+         (working (cl-count 'working threads :key #'codex-sidebar--activity))
+         (waiting (cl-count-if (lambda (th) (memq (codex-sidebar--activity th) '(approval input))) threads))
+         (groups (make-hash-table :test #'equal)))
+    (dolist (thread threads)
+      (when-let* ((p (codex-sidebar--project-for thread projects)))
+        (push thread (gethash (plist-get p :root) groups))))
+    (insert (codex-sidebar--columns
+             (propertize "Codex" 'face 'bold)
+             (propertize (format "%d working  %d waiting" working waiting) 'face 'shadow))
+            "\n")
+    (codex-sidebar--row
+     (codex-sidebar--columns "+ New chat" (propertize "n" 'face 'shadow)) '(:kind compose))
+    (codex-sidebar--row
+     (codex-sidebar--columns "  Search chats" (propertize "/" 'face 'shadow)) '(:kind search))
+    (codex-sidebar--row
+     (codex-sidebar--columns (concat "  Sort by " (if (eq codex-sidebar--sort 'priority) "priority" "recency"))
+                             (propertize "s" 'face 'shadow))
+     '(:kind sort))
+    (when pinned
+      (insert "\n")
+      (when (codex-sidebar--section 'pinned "Pinned" (length pinned))
+        (dolist (thread pinned) (codex-sidebar--thread-row thread 'pinned))))
+    (insert "\n")
+    (when (codex-sidebar--section 'recents "Recents" (length recent))
+      (let* ((shown (seq-take recent codex-sidebar-recent-count))
+             (reveal (and codex-sidebar--reveal-id
+                          (cl-find codex-sidebar--reveal-id recent :test #'equal
+                                   :key (lambda (th) (gethash "id" th))))))
+        (when (and reveal (not (memq reveal shown))) (push reveal shown))
+        (dolist (thread shown) (codex-sidebar--thread-row thread 'recents)))
+      (when (> (length recent) codex-sidebar-recent-count)
+        (codex-sidebar--row "  View all chats…" '(:kind search :group recents) 'shadow)))
+    (insert "\n")
+    (when (codex-sidebar--section 'projects "Projects" (length projects))
+      (codex-sidebar--row (codex-sidebar--columns "  + Open project…" (propertize "p" 'face 'shadow))
+                          '(:kind picker :group projects) 'font-lock-function-name-face)
+      (dolist (p projects)
+        (codex-sidebar--project-rows p (nreverse (gethash (plist-get p :root) groups)))))
+    (insert "\n" (propertize (concat "  " codex-sidebar--status "\n"
+                                    "  TAB fold  n new  p project  s sort\n"
+                                    "  / search  r rename  a archive  q hide\n") 'face 'shadow))))
 
 (defun codex-sidebar--render ()
   (when-let* ((buffer (get-buffer "*Codex*")))
     (with-current-buffer buffer
       (let* ((inhibit-read-only t)
              (codex-sidebar--directory-cache (make-hash-table :test #'equal))
-             (projects (codex-sidebar--all-projects))
+             (projects (codex-sidebar--all-projects t))
              (old-entry (codex-sidebar--entry))
              (old-key (and old-entry (codex-sidebar--entry-key old-entry)))
              (old-line (line-number-at-pos))
@@ -535,26 +793,7 @@ Keep the current view on error."
              (position nil)
              (distance nil))
         (erase-buffer)
-        (insert (propertize "Codex\n" 'face 'bold)
-                (propertize (concat codex-sidebar--status "\n\n") 'face 'shadow))
-        (insert (propertize "Current project\n" 'face 'bold))
-        (dolist (project projects)
-          (when (equal (plist-get project :root) codex-sidebar--selected)
-            (codex-sidebar--project-rows project)))
-        (insert (propertize "\nRecent chats\n" 'face 'bold))
-        (dolist (thread (seq-take codex-sidebar--threads codex-sidebar-recent-count))
-          (codex-sidebar--thread-row thread))
-        (insert (propertize "\nProjects\n" 'face 'bold))
-        (dolist (project projects)
-          (unless (equal (plist-get project :root) codex-sidebar--selected)
-            (codex-sidebar--project-rows project)))
-        (insert (propertize
-                 (concat "\nn new  RET open  TAB fold\n"
-                         (if (bound-and-true-p evil-local-mode)
-                             "j/k move  h/l fold/open  gg/G jump\ngr"
-                           "g")
-                         " refresh  / search  p project\nr rename  a archive  q hide\n")
-                 'face 'shadow))
+        (codex-sidebar--contents projects)
         (goto-char (point-min))
         (while (not (eobp))
           ;; A chat can occur in both Recent chats and an expanded project.
@@ -625,23 +864,28 @@ Keep the current view on error."
   (codex-sidebar-previous-entry 1))
 
 (defun codex-sidebar-parent ()
-  "Go to the chat's project, or collapse an expanded project."
+  "Fold this group or move to the parent of the current row."
   (interactive)
   (let* ((entry (codex-sidebar--entry))
-         (root (plist-get entry :root)))
-    (if (eq (plist-get entry :kind) 'project)
-        (when (member root codex-sidebar--expanded) (codex-sidebar-toggle-project))
-      (when root (codex-sidebar--goto-row 'project :root root)))))
+         (group (plist-get entry :group)))
+    (cond
+     ((and (eq (plist-get entry :kind) 'section)
+           (not (memq (plist-get entry :id) codex-sidebar--collapsed)))
+      (codex-sidebar-toggle-project))
+     ((and (eq (plist-get entry :kind) 'project)
+           (member (plist-get entry :root) codex-sidebar--expanded))
+      (codex-sidebar-toggle-project))
+     ((stringp group) (codex-sidebar--goto-row 'project :root group))
+     (group (codex-sidebar--goto-row 'section :id group)))))
 
 (defun codex-sidebar-expand-or-open ()
-  "Expand a project, enter its first row, or activate a chat."
+  "Expand a folded group, enter its first row, or activate an action."
   (interactive)
-  (let ((entry (codex-sidebar--entry)))
-    (if (eq (plist-get entry :kind) 'project)
-        (if (member (plist-get entry :root) codex-sidebar--expanded)
-            (codex-sidebar-next-entry 1)
-          (codex-sidebar-toggle-project))
-      (codex-sidebar-activate))))
+  (let* ((entry (codex-sidebar--entry))
+         (open (pcase (plist-get entry :kind)
+                 ('project (member (plist-get entry :root) codex-sidebar--expanded))
+                 ('section (not (memq (plist-get entry :id) codex-sidebar--collapsed))))))
+    (if open (codex-sidebar-next-entry 1) (codex-sidebar-activate))))
 
 ;;;###autoload
 (defun codex-sidebar-toggle ()
@@ -651,58 +895,142 @@ Keep the current view on error."
       (quit-window)
     (codex-sidebar-open)))
 
+(defun codex-sidebar--reveal (id)
+  "Reveal chat ID without changing the user's saved section preferences."
+  (unless (codex-sidebar--goto-row 'thread :id id)
+    (let* ((thread (cl-find id codex-sidebar--threads :test #'equal
+                            :key (lambda (item) (gethash "id" item))))
+           (codex-sidebar--directory-cache (make-hash-table :test #'equal))
+           (project (and thread (codex-sidebar--project-for thread (codex-sidebar--all-projects t))))
+           (group (cond ((and thread (codex-sidebar--pinned-p thread)) 'pinned)
+                        (project 'projects) (t 'recents))))
+      (setq codex-sidebar--collapsed (delq group codex-sidebar--collapsed))
+      (when (eq group 'projects)
+        (cl-pushnew (plist-get project :root) codex-sidebar--expanded :test #'equal)
+        (cl-pushnew (plist-get project :root) codex-sidebar--full-projects :test #'equal))
+      (when (eq group 'recents) (setq codex-sidebar--reveal-id id))
+      (codex-sidebar--render)
+      (codex-sidebar--goto-row 'thread :id id))))
+
 ;;;###autoload
 (defun codex-sidebar-open ()
-  "Open the chat sidebar with the current Projectile project selected.
-Outside a Projectile project, use the current directory as a temporary project."
+  "Focus the Codex sidebar, returning to the originating chat when possible."
   (interactive)
-  (let ((thread-id codex-sidebar-thread-id)
-        (project (if codex-sidebar-project-root
-                     (list :root codex-sidebar-project-root
-                           :name (file-name-nondirectory
-                                  (directory-file-name codex-sidebar-project-root)))
-                   (codex-sidebar--context))))
+  (let ((thread-id codex-sidebar-thread-id))
     (codex-sidebar--load-state)
-    (codex-sidebar--remember project)
-    (setq codex-sidebar--selected (plist-get project :root))
-    (cl-pushnew codex-sidebar--selected codex-sidebar--expanded :test #'equal)
     (codex-sidebar--show)
-    (codex-sidebar-refresh)
-    (or (and thread-id (codex-sidebar--goto-row 'thread :id thread-id))
-        (codex-sidebar--goto-row 'project :root codex-sidebar--selected)))
+    (codex-sidebar--start-poll)
+    (when thread-id (codex-sidebar--reveal thread-id))
+    (unless (codex-sidebar--entry) (codex-sidebar-first-entry))
+    (codex-sidebar-refresh))
   (add-hook 'window-selection-change-functions #'codex-sidebar--focus-refresh))
 
+(defun codex-sidebar--pick-project ()
+  "Offer Codex projects first, plus other local folders and a folder picker."
+  (let* ((codex-sidebar--directory-cache (make-hash-table :test #'equal))
+         (choices (mapcar
+                   (lambda (project)
+                     (cons (format "%s   %s" (plist-get project :name)
+                                   (abbreviate-file-name (plist-get project :root)))
+                           project))
+                   (codex-sidebar--all-projects)))
+         (open "+ Open folder…")
+         (completion-extra-properties '(:display-sort-function identity :cycle-sort-function identity))
+         (choice (completing-read "Choose project: " (append choices (list (list open))) nil t)))
+    (or (cdr (assoc choice choices))
+        (when (equal choice open)
+          (let ((dir (read-directory-name "Open local folder: " nil nil t)))
+            (when (or (file-remote-p dir) (not (file-directory-p dir)))
+              (user-error "Choose an existing local directory"))
+            (codex-sidebar--local-project dir)))
+        (user-error "Choose a project"))))
+
+(defun codex-sidebar--choose (project)
+  "Keep an explicitly chosen local PROJECT available without editing Codex."
+  (let ((root (plist-get project :root)))
+    (setq codex-sidebar--selected root)
+    (unless (plist-get project :id)
+      (codex-sidebar--remember (plist-put (copy-sequence project) :chosen t)))))
+
 (defun codex-sidebar-select-project ()
-  "Select a known Projectile project or a temporary directory."
+  "Focus a project from the Codex list or an explicitly chosen folder."
   (interactive)
-  (let* ((roots (delete-dups (append projectile-known-projects
-                                    (mapcar (lambda (p) (plist-get p :root)) (codex-sidebar--all-projects)))))
-         (root (completing-read "Project directory (or enter another directory): " roots nil nil))
-         (default-directory (codex-sidebar--directory root)))
-    (unless (file-directory-p default-directory) (user-error "Directory does not exist"))
-    (with-temp-buffer (setq default-directory (codex-sidebar--directory root)) (codex-sidebar-open))))
+  (codex-sidebar--load-state)
+  (let* ((project (codex-sidebar--pick-project))
+         (root (plist-get project :root)))
+    (codex-sidebar--choose project)
+    (setq codex-sidebar--collapsed (delq 'projects codex-sidebar--collapsed))
+    (cl-pushnew root codex-sidebar--expanded :test #'equal)
+    (codex-sidebar--save-state)
+    (unless (derived-mode-p 'codex-sidebar-mode) (codex-sidebar-open))
+    (codex-sidebar--render)
+    (codex-sidebar--goto-row 'project :root root)))
+
+(defun codex-sidebar-compose (&optional choose)
+  "Start a chat in this project.  With CHOOSE or outside a project, ask first."
+  (interactive "P")
+  (let* ((entry (unless choose (codex-sidebar--entry)))
+         (group (plist-get entry :group))
+         (project (or (plist-get entry :project)
+                      (and (stringp group)
+                           (cl-find group (codex-sidebar--all-projects t)
+                                    :key (lambda (p) (plist-get p :root)) :test #'equal))
+                      (codex-sidebar--pick-project)))
+         (roots (plist-get project :roots))
+         (root (if (cdr roots)
+                   (completing-read "Project folder: " roots nil t)
+                 (plist-get project :root))))
+    (codex-sidebar--choose project)
+    (codex-sidebar-new-chat root)))
+
+(defun codex-sidebar-toggle-sort ()
+  "Switch between priority and recency for chats in every section."
+  (interactive)
+  (setq codex-sidebar--sort (if (eq codex-sidebar--sort 'priority) 'recent 'priority))
+  (codex-sidebar--save-state)
+  (codex-sidebar--render))
 
 (defun codex-sidebar-activate ()
-  "Open the chat or select the project on the current line."
+  "Open a chat, toggle a section or activate the selected action."
   (interactive)
   (let ((entry (codex-sidebar--entry)))
     (pcase (plist-get entry :kind)
       ('thread (codex-sidebar--open-thread (plist-get entry :thread)))
-      ('new (codex-sidebar-new-chat (plist-get entry :root)))
-      ('project
-       (setq codex-sidebar--selected (plist-get entry :root))
-       (cl-pushnew codex-sidebar--selected codex-sidebar--expanded :test #'equal)
-       (codex-sidebar--remember (plist-get entry :project)) (codex-sidebar--render)))))
+      ((or 'compose 'new) (codex-sidebar-compose))
+      ('picker (codex-sidebar-select-project))
+      ('search (codex-sidebar-search))
+      ('sort (codex-sidebar-toggle-sort))
+      ('more
+       (let ((root (plist-get entry :root)))
+         (if (member root codex-sidebar--full-projects)
+             (setq codex-sidebar--full-projects (delete root codex-sidebar--full-projects))
+           (push root codex-sidebar--full-projects))
+         (codex-sidebar--render)))
+      ((or 'project 'section) (codex-sidebar-toggle-project)))))
 
 (defun codex-sidebar-toggle-project ()
-  "Expand or collapse the project on the current line."
+  "Toggle the current section or project, or fold a chat's parent."
   (interactive)
-  (let* ((entry (codex-sidebar--entry)) (root (plist-get entry :root)))
-    (when (eq (plist-get entry :kind) 'project)
-      (if (member root codex-sidebar--expanded)
-          (setq codex-sidebar--expanded (delete root codex-sidebar--expanded))
-        (push root codex-sidebar--expanded))
-      (codex-sidebar--save-state) (codex-sidebar--render))))
+  (let* ((entry (codex-sidebar--entry))
+         (kind (plist-get entry :kind))
+         (id (plist-get entry :id))
+         (root (plist-get entry :root)))
+    (pcase kind
+      ('section
+       (if (memq id codex-sidebar--collapsed)
+           (setq codex-sidebar--collapsed (delq id codex-sidebar--collapsed))
+         (push id codex-sidebar--collapsed)))
+      ('project
+       (if (member root codex-sidebar--expanded)
+           (setq codex-sidebar--expanded (delete root codex-sidebar--expanded))
+         (push root codex-sidebar--expanded)))
+      (_ (when (plist-get entry :group)
+           (codex-sidebar-parent)
+           (when (memq (plist-get (codex-sidebar--entry) :kind) '(section project))
+             (codex-sidebar-toggle-project)))))
+    (when (memq kind '(section project))
+      (codex-sidebar--save-state)
+      (codex-sidebar--render))))
 
 ;;; Chat tabs
 
@@ -889,8 +1217,17 @@ Leave the prompt in the composer for review."
        (codex-sidebar--terminal-input input t)))
     (_ (user-error "Copy an image or Finder files, or choose a file with C-c C-f"))))
 
+(defun codex-sidebar-send-tab ()
+  "Forward Tab to the Codex composer for native completion."
+  (interactive)
+  (codex-sidebar--terminal-input "\t"))
+
 (defvar codex-sidebar-terminal-mode-map
   (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "TAB") #'codex-sidebar-open)
+    (define-key map (kbd "<tab>") #'codex-sidebar-open)
+    (define-key map (kbd "C-c TAB") #'codex-sidebar-send-tab)
+    (define-key map (kbd "C-c <tab>") #'codex-sidebar-send-tab)
     (dotimes (n 9)
       (define-key map (kbd (format "C-c %d" (1+ n))) #'codex-sidebar-select-tab))
     (define-key map (kbd "C-c C-v") #'codex-sidebar-attach-clipboard)
@@ -918,6 +1255,8 @@ Leave the prompt in the composer for review."
 
 (with-eval-after-load 'evil
   (evil-define-key* '(normal insert) codex-sidebar-terminal-mode-map
+    (kbd "TAB") #'codex-sidebar-open
+    (kbd "<tab>") #'codex-sidebar-open
     (kbd "C-y") #'codex-sidebar-scroll-line-up
     (kbd "C-e") #'codex-sidebar-scroll-line-down
     (kbd "C-u") #'codex-sidebar-scroll-up
@@ -1049,6 +1388,7 @@ If FRESH, start a new chat."
    (lambda (_result)
      (let ((thread (make-hash-table :test #'equal)))
        (puthash "cwd" root thread)
+       (puthash "createdAt" (floor (float-time)) thread)
        (puthash "id" (format "pending:%s:%s" (float-time) (cl-incf codex-sidebar--sequence)) thread)
        (push thread codex-sidebar--drafts)
        (push thread codex-sidebar--threads)
@@ -1140,7 +1480,9 @@ With prefix SHOW-IDS, include full IDs for all chats, not just duplicates."
     (set-keymap-parent map special-mode-map)
     (define-key map (kbd "RET") #'codex-sidebar-activate)
     (define-key map (kbd "TAB") #'codex-sidebar-toggle-project)
-    (define-key map (kbd "n") #'codex-sidebar-new-chat)
+    (define-key map (kbd "n") #'codex-sidebar-compose)
+    (define-key map (kbd "s") #'codex-sidebar-toggle-sort)
+    (define-key map (kbd "<tab>") #'codex-sidebar-toggle-project)
     (define-key map (kbd "g") #'codex-sidebar-refresh)
     (define-key map (kbd "p") #'codex-sidebar-select-project)
     (define-key map (kbd "/") #'codex-sidebar-search)
@@ -1150,7 +1492,7 @@ With prefix SHOW-IDS, include full IDs for all chats, not just duplicates."
     map))
 
 (define-derived-mode codex-sidebar-mode special-mode "Codex"
-  "Navigate saved Codex chats grouped by Projectile project."
+  "Navigate pinned and recent chats and browse Codex projects."
   (setq-local truncate-lines t cursor-type 'box))
 
 ;; Give Evil a local prefix map for g.  Overriding the whole special-mode
@@ -1168,7 +1510,9 @@ With prefix SHOW-IDS, include full IDs for all chats, not just duplicates."
     "q" #'quit-window
     (kbd "RET") #'codex-sidebar-activate
     (kbd "TAB") #'codex-sidebar-toggle-project
-    "n" #'codex-sidebar-new-chat
+    (kbd "<tab>") #'codex-sidebar-toggle-project
+    "n" #'codex-sidebar-compose
+    "s" #'codex-sidebar-toggle-sort
     "p" #'codex-sidebar-select-project
     "/" #'codex-sidebar-search
     "r" #'codex-sidebar-rename-chat

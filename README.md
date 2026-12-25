@@ -1,8 +1,8 @@
 # codex-sidebar
 
 A project and recent-chat sidebar for Codex CLI conversations in Emacs with Ghostel or vterm.
-Projectile selects the current repository; outside a project, the current
-directory becomes a temporary project named after that directory.
+The sidebar shows Pinned, Recents and Projects. It uses the Codex app’s
+project names and order when the local server supplies them.
 
 Chat history stays in Codex's local store. A background client connects to Codex's
 shared app-server daemon over its local WebSocket proxy. It reads metadata and
@@ -18,7 +18,8 @@ transcripts, SQLite scraping, or API key is needed beyond normal Codex CLI login
   loads the selected backend only when it needs to start a terminal.
 - Codex CLI on Emacs's `exec-path`, signed in using your normal setup.
 - The app-server methods `thread/list`, `thread/loaded/list`, `thread/name/set`, and
-  `thread/archive`. Tested with Codex CLI 0.180.0.
+  `thread/archive`. The optional experimental `project/list` API provides the
+  project catalog. Tested with Codex CLI 0.180.0.
 
 ## Install
 
@@ -31,8 +32,9 @@ Put this checkout on `load-path` and bind the entry point:
   :bind ("C-x c" . codex-sidebar-open))
 ```
 
-`M-x codex-sidebar-open` selects the current Projectile repository and opens its
-group on the left. Press `n` for a new chat or Enter on an existing one. Selecting
+`M-x codex-sidebar-open` opens the sidebar on the left. Press `p` to browse a
+project, or `n` to choose where a new chat should start. Inside a project,
+`n` uses that project and asks which folder to use if it has several. Selecting
 a live chat reuses its buffer; selecting a closed chat resumes its saved ID in a
 new terminal. Buffers are identified by chat ID, so multiple conversations in one
 project are independent.
@@ -107,6 +109,8 @@ tab and leaves saved history available in the sidebar.
 
 | Keys in a chat | Action |
 |---|---|
+| `Tab` | Focus the sidebar on this chat, revealing it if needed |
+| `C-c Tab` | Forward Tab to the Codex CLI for completion |
 | `C-c 1` through `C-c 9` | Jump to a numbered chat |
 | `C-c ]` / `C-c [` | Next / previous chat, wrapping at the ends |
 | `gt` / `gT` in Evil normal state | Next / previous chat |
@@ -127,6 +131,15 @@ files, look for an image marker in the draft. Other files appear as quoted
 local paths that Codex can read subject to its permissions. Check the draft
 before pressing Enter. Ordinary text uses your usual paste command.
 
+## Choosing a project
+
+Press `p` for a searchable list of Codex projects, folders from history and
+Projectile folders. Select **Open folder…** for any other local directory.
+An explicitly added folder stays in Emacs. Browsing never creates, renames or
+reorders projects in the Codex app. Project membership follows the server's
+assignment when available and otherwise uses the closest enclosing project
+folder. Existing chats always resume in their original working directory.
+
 ## Sidebar keys
 
 With Evil loaded, the sidebar uses motion state. These bindings are local to
@@ -134,10 +147,11 @@ the sidebar and leave your leader keys available.
 
 | Key | Action |
 |---|---|
-| Enter / click | Select project or open/resume chat |
-| TAB | Expand/collapse project |
-| n | New chat in selected project |
-| p | Select a Projectile project or enter another directory |
+| Enter / click | Open a chat, toggle a group or activate the selected action |
+| TAB | Fold or expand a section or project |
+| n | Start in the highlighted project, or choose one from elsewhere |
+| p | Choose a project or open a local folder |
+| s | Toggle priority and recent order |
 | `j` / `k` (Evil) | Next / previous selectable row, skipping headings and help |
 | `h` / `l` (Evil) | Go to parent or fold / expand or open |
 | `gg` / `G` (Evil) | First / last selectable row |
@@ -147,8 +161,21 @@ the sidebar and leave your leader keys available.
 | a | Archive chat, with confirmation; close its terminal first |
 | q | Hide sidebar |
 
-`●` means an Emacs terminal for this chat is still running, not necessarily that
-the model is working. Normal Codex permissions, approvals, model settings, and
+Priority puts requests for input or approval and errors first, then unread
+results, working chats and idle chats. Newer activity wins within each group.
+Recent order uses time alone. The sidebar remembers sorting and folds.
+
+| Mark | Meaning |
+|---|---|
+| `!` | Approval, reply or error needing attention |
+| `◆` | Unread result reported by Codex |
+| `●` | Active work, with the thread's configured model if available |
+| `○` | Idle chat with a running Emacs terminal |
+| `·` | Other saved chat |
+
+Hover over a title for the full name, working directory, model and status.
+The model comes from thread metadata and can differ from the model serving
+a particular turn. Normal Codex permissions, approvals, model settings, and
 authentication remain in the terminal. Exiting Codex automatically kills its
 terminal buffer. Closing a terminal preserves history.
 Empty tabs stay visible while their terminal is running and disappear when it
@@ -159,9 +186,9 @@ If Codex is waiting for a folder trust decision, the project can show a
 pending new chat. Reopen that row to review the CLI prompt before starting
 another chat in the same directory.
 
-History refreshes on opening/focusing the sidebar, terminal exit, applicable
-metadata events, or `g`; there is no repeating polling timer. Titles/status from
-another client may need a refresh. The default history limit is 500 chats.
+The sidebar responds to status notifications and checks for activity in
+other clients every five seconds while visible. Refresh manually with `gr`
+in Evil or `g` in plain Emacs. The default history limit is 500 chats.
 
 ## Configuration
 
@@ -176,6 +203,10 @@ another client may need a refresh. The default history limit is 500 chats.
 - `codex-sidebar-remote-endpoint`: shared server endpoint (default `unix://`).
 - `codex-sidebar-width`: sidebar columns (default 42).
 - `codex-sidebar-history-limit` and `codex-sidebar-recent-count`: history size.
+- `codex-sidebar-project-chat-count` sets the number of chats shown before
+  **Show more** in each project. The default is six.
+- `codex-sidebar-refresh-interval` sets the interval for visible history checks.
+  Set it to zero to disable periodic checks.
 - `codex-sidebar-request-timeout`: metadata RPC deadline.
 - `codex-sidebar-project-open-hook`: functions called with the chat directory
   after opening a chat. Defaults to `codex-sidebar-register-project`; set it to
@@ -185,8 +216,7 @@ another client may need a refresh. The default history limit is 500 chats.
 - `codex-sidebar-server-arguments`: metadata server invocation, if your CLI
   requires a different transport setup.
 
-Projects are grouped by canonical directory. Git worktrees remain separate
-projects, and identical folder names in different locations stay distinct.
+Servers without a project catalog fall back to local folders from history.
 Deleted project directories cannot be resumed until restored. TRAMP projects are
 not currently supported. Use the same `CODEX_HOME` environment in the app-server
 and terminal to see the same saved chats.
