@@ -121,6 +121,9 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 | Keys in a thread | Action |
 |---|---|
 | `M-k` | Find and open a conversation in this panel |
+| Click a file link, `C-c C-o` or Evil normal `gf` | Open a file beside the thread. Away from a link, the keyboard commands offer a link picker |
+| `C-/` or `←` at the empty prompt with “← for agents” | Focus the Emacs sidebar |
+| `F3` | Search the current Emacs buffer with incremental search |
 | `Shift-Tab` | Open queued questions when the footer says `⇧← to answer`. Otherwise send Shift-Tab |
 | `Shift-Left` | Open the same question picker at that prompt. Otherwise keep the usual Shift-Left binding |
 | `F18` or mapped `Caps Lock` | Focus the sidebar on this thread, revealing it if needed |
@@ -134,7 +137,7 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 | `C-c ]` / `C-c [` | Next / previous thread, wrapping at the ends |
 | `gt` / `gT` in Evil normal state | Next / previous thread |
 | `M-↑` / `M-↓` | Previous / next message |
-| `C-c r` or Evil normal `gr` | Move the cursor into the highlighted message or latest visible reply |
+| `C-t`, `C-c r` or Evil normal `gr` | Move the cursor into the highlighted message or latest visible reply |
 | `Esc` after a message jump | Open the highlighted prompt, reply or progress message in the reader |
 | `v` / `V` in Evil normal state | Select characters / lines in the response |
 | `j` / `k` in Evil normal state | Scroll down / up by line, including counts such as `5k` |
@@ -196,6 +199,29 @@ The helper temporarily adds a keyboard mapping while a Codex panel has
 focus. It leaves existing Caps Lock mappings alone and restores the key
 when focus leaves Codex or the editor exits. It receives only the focus
 state from Emacs. Use `M-x codex-sidebar-caps-lock-mode` to disable it.
+
+### Opening files in Emacs
+
+Click a file link in the terminal or the Org reader to visit it in another
+Emacs window. A line or column suffix such as `#L20C4` or `:20:4` moves point
+to that location. Directories open in Dired. Web links use Emacs's
+`browse-url` setting. Dragging selects text without following the link.
+
+From the prompt, `C-c C-o` opens a single detected target directly or offers
+completion when several are available. When the CLI shows a label without
+its URL, clicking the label checks the last 12 turns for a unique matching
+link. For an older, wrapped or ambiguous label, open its response in the
+Org reader with `M-↑` and `Esc`, then use `gf` on the link.
+
+Relative paths start in the thread's project. SSH threads open files over
+TRAMP using the configured SSH destination. Opening a remote file can
+establish a separate SSH connection. Link text cannot select a new host.
+
+New terminals use `--disable tui_workspace` to keep the CLI's workspace
+panels closed. This applies only to terminals launched by this package.
+Set `codex-sidebar-cli-workspace` to `t` for a client without this feature.
+Existing terminals pick up the Emacs bindings on reload and keep their
+original launch options. The CLI still handles input, questions and approvals.
 
 ### Copying from a response
 

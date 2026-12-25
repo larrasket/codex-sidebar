@@ -17,10 +17,12 @@
 (require 'subr-x)
 (require 'seq)
 (require 'tab-line)
+(require 'url-util)
 (require 'projectile)
 (declare-function evil-define-minor-mode-key "evil-core" (state mode key def &rest bindings))
 (declare-function evil-normalize-keymaps "evil-core" (&optional state))
 (declare-function evil-normal-state "evil-states" (&optional arg))
+(declare-function evil-mouse-drag-region "evil-commands" (event))
 (declare-function evil-local-mode "evil-core" (&optional arg))
 (declare-function evil-insert-state "evil-states" (&optional arg))
 (declare-function evil-visual-type "evil-states" (&optional selection))
@@ -30,6 +32,8 @@
 (declare-function evil-scroll-page-up "evil-commands" (count))
 (declare-function evil-scroll-page-down "evil-commands" (count))
 (declare-function org-cycle "org-cycle" (&optional arg))
+(declare-function org-element-context "org-element" (&optional element))
+(declare-function org-element-property "org-element" (property element))
 (defvar org-inhibit-startup)
 (defvar evil-visual-mark)
 (defvar evil-visual-point)
@@ -49,7 +53,6 @@
 (declare-function ghostel-paste-string "ghostel" (string))
 (declare-function ghostel-alt-screen-p "ghostel" ())
 (declare-function ghostel-copy-mode "ghostel" (&optional sticky))
-(declare-function ghostel-mouse-drag-or-set-region "ghostel" (event))
 (declare-function ghostel-readonly-exit "ghostel" ())
 (declare-function vterm-send-string "vterm" (string &optional paste-p))
 (defvar ghostel-kill-buffer-on-exit)
@@ -72,6 +75,11 @@ Install the selected package and its native module separately."
   :type 'hook)
 (defcustom codex-sidebar-cli-arguments nil
   "Additional CLI arguments for interactive threads." :type '(repeat string))
+(defcustom codex-sidebar-cli-workspace nil
+  "Keep the CLI workspace in newly opened terminals.
+By default Emacs owns sidebar navigation and file previews.  Set this
+to non-nil for older clients without the tui_workspace feature."
+  :type 'boolean)
 (defcustom codex-sidebar-remote-endpoint "unix://"
   "Shared endpoint for terminal threads.  Nil uses the CLI's local resume path."
   :type '(choice (const nil) string))
@@ -2264,6 +2272,7 @@ Leave plain replies alone so their indentation and blank lines survive."
               org-src-fontify-natively nil
               org-confirm-babel-evaluate t)
   (buffer-disable-undo)
+  (add-hook 'org-open-at-point-functions #'codex-sidebar--follow-org-link -90 t)
   (visual-line-mode 1)
   (setq-local codex-sidebar--reader-source source codex-sidebar--reader-row row
               filter-buffer-substring-function #'codex-sidebar--response-text
@@ -2570,15 +2579,236 @@ Freeze only the displayed terminal.  The underlying turn keeps running."
           (save-excursion (forward-line 1) (re-search-forward "^›\\(?:[ \t]\\|$\\)" nil t))
           (point)))))
 
-(defun codex-sidebar--mouse-drag (event)
-  "Finish a mouse drag and copy the selected text locally.
-When Codex tracks mouse events, Ghostel sends the button release to
-the CLI instead of selecting text.  Complete that gesture, then let
-Emacs handle the region without enabling terminal clipboard writes."
+;;; Native navigation
+
+(defun codex-sidebar--link-file (target)
+  "Resolve TARGET against the thread's project and original SSH profile.
+Never take an SSH destination or a TRAMP method from model output."
+  (let* ((profile (car-safe codex-sidebar-thread-id))
+         (host (plist-get (cdr profile) :host))
+         (root (or codex-sidebar-project-root default-directory))
+         (literal (string-prefix-p "fileref:" target))
+         (path (cond
+                (literal (substring target 8))
+                ((string-match (rx string-start "file://" (group (* (not "/")))
+                                   (group "/" (* not-newline)) string-end) target)
+                 (let ((authority (downcase (match-string 1 target)))
+                       (name (match-string 2 target))
+                       (server (if host (car (last (split-string host "@"))) (system-name))))
+                   (unless (member authority (list "" "localhost" (downcase server)))
+                     (user-error "File link belongs to another host"))
+                   name))
+                ((string-prefix-p "file:" target) (substring target 5))
+                (t target))))
+    (unless literal
+      (setq path (decode-coding-string
+                  (url-unhex-string (encode-coding-string path 'utf-8) t) 'utf-8)))
+    (when (or (string-empty-p path)
+              (string-match-p (rx cntrl) path)
+              (string-match-p (rx string-start (or "//" (seq (+ (any alnum "+.-")) ":"))) path)
+              (and profile (string-prefix-p "~" path) (not (string-prefix-p "~/" path)))
+              (file-remote-p path))
+      (user-error "Unsupported file link"))
+    (let ((file (if (and profile (string-prefix-p "~/" path))
+                    path
+                  (expand-file-name path (file-name-as-directory root)))))
+      (when (file-remote-p file) (user-error "Unexpected remote file name"))
+      (if (not profile) file
+        (unless (and (stringp host)
+                     (string-match-p (rx string-start (+ (any alnum "_.@-")) string-end) host))
+          (user-error "Use an SSH alias for this project's file links"))
+        (concat "/ssh:" host ":" file)))))
+
+(defun codex-sidebar--visit-link (target)
+  "Visit TARGET in Emacs.  Keep the conversation open beside the file."
+  (let ((source (or codex-sidebar--reader-source (current-buffer))))
+    (unless (buffer-live-p source) (user-error "The source terminal is closed"))
+    (if (string-match-p (rx string-start "http" (? "s") "://") target)
+        (browse-url target)
+      (let* ((suffix (string-match
+                      (rx (or "#L" "#" "::" ":") (group (+ digit))
+                          (? (any ":C") (group (+ digit)))
+                          (? "-" (? "L") (+ digit) (? (any ":C") (+ digit))) string-end)
+                      target))
+             (line (and suffix (string-to-number (match-string 1 target))))
+             (col (and suffix (match-string 2 target)))
+             (file (with-current-buffer source
+                     (codex-sidebar--link-file (substring target 0 suffix))))
+             (enable-local-variables :safe)
+             (enable-local-eval nil))
+        (cond ((file-regular-p file)
+               (find-file-other-window file)
+               (when line
+                 (goto-char (point-min))
+                 (forward-line (max 0 (1- line)))
+                 (when col (move-to-column (max 0 (1- (string-to-number col)))))))
+              ((file-directory-p file) (dired-other-window file))
+              (t (user-error "No such file in this thread: %s" file)))))))
+
+(defun codex-sidebar--org-link ()
+  "Get the original link at point in a response reader."
+  (let ((element (org-element-context)))
+    (when (eq (car element) 'link)
+      (org-element-property :raw-link element))))
+
+(defun codex-sidebar--follow-org-link ()
+  "Keep file clicks in this Org reader on the source terminal's host."
+  (when-let* ((link (codex-sidebar--org-link))
+              ((not (string-prefix-p "#" link))))
+    (codex-sidebar--visit-link link)
+    t))
+
+(defun codex-sidebar--terminal-link (pos)
+  "Read a terminal hyperlink at POS without opening it or probing the disk."
+  (let ((uri (get-text-property pos 'help-echo)))
+    (when (and (stringp uri)
+               (or (get-text-property pos 'ghostel-link-id)
+                   (get-text-property pos 'ghostel-link-text)))
+      ;; Ghostel resolves detected paths against the local PTY directory,
+      ;; which need not be the project directory on the SSH server.
+      (if-let* (((string-prefix-p "fileref:" uri))
+                (raw (get-text-property pos 'ghostel-link-text)))
+          (concat "fileref:" raw)
+        uri))))
+
+(defconst codex-sidebar--displayed-file
+  (rx "(" (group (or (seq (* (not (any "()\n"))) "/" (+ (not (any "()\n"))))
+                     (seq (+ (not (any "()\n"))) "." alpha (* (any alnum "_-"))
+                          (? (or ":" "#L") (+ digit) (? (any ":C") (+ digit)))))) ")")
+  "File targets rendered as label (path) with the CLI workspace off.")
+
+(defun codex-sidebar--possible-label-p ()
+  "Is point on a link label whose target may only exist in the saved reply?"
+  (let ((face (get-text-property (point) 'face)))
+    (and (not codex-sidebar--reader-source)
+         (or (and (consp face) (plist-get face :underline))
+             (save-excursion
+               (re-search-forward codex-sidebar--displayed-file (line-end-position) t))))))
+
+(defun codex-sidebar--label-targets (turns line column)
+  "Find Markdown targets in TURNS with an exact label at COLUMN of LINE.
+Return all distinct matches so a repeated label never guesses a file."
+  (let ((case-fold-search nil) targets)
+    (dolist (turn turns)
+      (dolist (item (gethash "items" turn))
+        (when (equal (gethash "type" item) "agentMessage")
+          (let ((text (or (gethash "text" item) "")) (start 0))
+            (while (string-match
+                    (rx "[" (group (+ (not (any "[]\n")))) "]("
+                        (group (+ (not (any "()\n")))) ")")
+                    text start)
+              (setq start (match-end 0))
+              (let ((label (match-string 1 text))
+                    (target (match-string 2 text)))
+                (when (and (string-match (regexp-quote label) line
+                                         (max 0 (- (1+ column) (length label))))
+                           (<= (match-beginning 0) column)
+                           (< column (match-end 0)))
+                  (cl-pushnew target targets :test #'equal))))))))
+    targets))
+
+(defun codex-sidebar--resolve-label (pos)
+  "Resolve a clicked label at POS when the terminal did not receive a URI."
+  (let* ((source (current-buffer)) (window (selected-window))
+         (key codex-sidebar-thread-id) (profile (car-safe key))
+         (id (if profile (cdr key) key))
+         (beg (save-excursion (goto-char pos) (line-beginning-position)))
+         (line (save-excursion
+                 (goto-char pos)
+                 (buffer-substring-no-properties beg (line-end-position)))))
+    (codex-sidebar--request-for
+     profile "thread/turns/list"
+     `((threadId . ,id) (limit . 12) (sortDirection . "desc")
+       (itemsView . "summary") (deferImages . t))
+     (lambda (result)
+       ;; A redraw or tab change while waiting must never open a stale target.
+       (when (and (eq window (selected-window)) (eq source (window-buffer window))
+                  (eq source (codex-sidebar--live-buffer key)))
+         (with-current-buffer source
+           (when (and (<= beg (point-max))
+                      (equal line (save-excursion
+                                    (goto-char beg)
+                                    (buffer-substring-no-properties beg (line-end-position)))))
+             (let ((targets (codex-sidebar--label-targets (gethash "data" result) line (- pos beg))))
+               (if (length= targets 1)
+                   (condition-case err
+                       (codex-sidebar--visit-link (car targets))
+                     (error (message "%s" (error-message-string err))))
+                 (message "No unique link here.  Use C-c r to open the full response.")))))))
+     (lambda (err) (message "Could not resolve link: %s" err)))))
+
+(defun codex-sidebar--link-at-point ()
+  "Find a target in an Org response or on the current terminal row."
+  (if codex-sidebar--reader-source (codex-sidebar--org-link)
+    (or (codex-sidebar--terminal-link (point))
+        (let ((pos (point)) (end (line-end-position)))
+          (save-excursion
+            (beginning-of-line)
+            (catch 'link
+              (while (re-search-forward codex-sidebar--displayed-file end t)
+                (when (<= (match-beginning 0) pos (1- (point)))
+                  (throw 'link (match-string-no-properties 1))))))))))
+
+(defun codex-sidebar--link-choices ()
+  "Collect links from this response or terminal screen for completion."
+  (let* ((root (and codex-sidebar-project-root
+                    (directory-file-name codex-sidebar-project-root)))
+         (headers (and root (mapcar (lambda (s) (concat "fileref:" s))
+                                    (list root (abbreviate-file-name root)))))
+         links)
+    (save-excursion
+      (goto-char (point-min))
+      (if codex-sidebar--reader-source
+          (while (search-forward "[[" nil t)
+            (when-let* ((target (codex-sidebar--org-link))) (push target links)))
+        (while (< (point) (point-max))
+          (when-let* ((target (codex-sidebar--terminal-link (point)))
+                      ((not (member (directory-file-name target) headers))))
+            (push target links))
+          (goto-char (next-single-property-change (point) 'help-echo nil (point-max))))
+        (goto-char (point-min))
+        (while (re-search-forward codex-sidebar--displayed-file nil t)
+          (unless (codex-sidebar--terminal-link (match-beginning 1))
+            (push (match-string-no-properties 1) links)))))
+    (delete-dups links)))
+
+(defun codex-sidebar-open-link ()
+  "Visit the link at point, or choose a link from the current response."
+  (interactive)
+  (if-let* ((target (codex-sidebar--link-at-point)))
+      (codex-sidebar--visit-link target)
+    (if (codex-sidebar--possible-label-p)
+        (codex-sidebar--resolve-label (point))
+      (pcase (codex-sidebar--link-choices)
+        ('nil (user-error "No link here.  Try the full response with C-c r"))
+        (links (codex-sidebar--visit-link
+                (if (cdr links) (completing-read "Open link: " links nil t)
+                  (car links))))))))
+
+(defun codex-sidebar--mouse-press (event)
+  "Keep EVENT in Emacs.  Codex opens previews on press, before release."
   (interactive "e")
-  (when (bound-and-true-p ghostel--mouse-drag-button)
-    (ghostel-mouse-drag-or-set-region event))
-  (mouse-set-region event))
+  (select-window (posn-window (event-start event)))
+  (let ((pos (posn-point (event-start event))))
+    (when (and (integer-or-marker-p pos)
+               (not (save-excursion
+                      (goto-char pos)
+                      (or (codex-sidebar--link-at-point) (codex-sidebar--possible-label-p)))))
+      (if (eq (bound-and-true-p evil-state) 'normal)
+          (evil-mouse-drag-region event)
+        (mouse-drag-region event)))))
+
+(defun codex-sidebar--mouse-click (event)
+  "Visit the link under EVENT without passing the click to Codex."
+  (interactive "e")
+  (let* ((posn (event-start event)) (pos (posn-point posn)))
+    (select-window (posn-window posn))
+    (when (integer-or-marker-p pos)
+      (if-let* ((target (save-excursion (goto-char pos) (codex-sidebar--link-at-point))))
+          (codex-sidebar--visit-link target)
+        (if (save-excursion (goto-char pos) (codex-sidebar--possible-label-p))
+            (codex-sidebar--resolve-label pos)
+          (mouse-set-point event))))))
 
 (defun codex-sidebar--copy-text (original beg end delete)
   "Strip the two-column Codex gutter from complete rows copied via ORIGINAL.
@@ -2937,9 +3167,19 @@ Leave the prompt in the composer for review."
     (lambda (cmd) (when (codex-sidebar--queued-question-p) cmd)))
   "Let Shift-Left reach the question picker ahead of Evil word motions.")
 
+(defconst codex-sidebar--empty-left-key
+  '(menu-item "" codex-sidebar-open :filter
+    (lambda (cmd)
+      (when (and (not (codex-sidebar--copying-p))
+                 (save-excursion
+                   (goto-char (point-max))
+                   (forward-line -5)
+                   (search-forward "← for agents" nil t)))
+        cmd)))
+  "Use the Emacs sidebar when moving left would open the CLI agent list.")
+
 (defvar codex-sidebar-terminal-mode-map
   (let ((map (make-sparse-keymap)))
-    (define-key map [remap ghostel-mouse-drag-or-set-region] #'codex-sidebar--mouse-drag)
     (define-key map (kbd "M-k") #'codex-sidebar-search)
     (define-key map (kbd "TAB") #'codex-sidebar-send-tab)
     (define-key map [backtab] #'codex-sidebar-send-backtab)
@@ -2970,6 +3210,23 @@ Leave the prompt in the composer for review."
     (define-key map (kbd "C-c ]") #'codex-sidebar-next-tab)
     (define-key map (kbd "C-c [") #'codex-sidebar-previous-tab)
     map))
+
+(defconst codex-sidebar--native-bindings
+  (list [down-mouse-1] #'codex-sidebar--mouse-press
+        [down-mouse-2] #'ignore
+        [mouse-1] #'codex-sidebar--mouse-click
+        [drag-mouse-1] #'mouse-set-region
+        [remap ghostel-open-link-at-click] #'codex-sidebar--mouse-click
+        [remap ghostel-open-link-at-point] #'codex-sidebar-open-link
+        (kbd "C-c C-o") #'codex-sidebar-open-link
+        (kbd "C-/") #'codex-sidebar-open
+        (kbd "C-t") #'codex-sidebar-read-response
+        [f3] #'isearch-forward)
+  "Use Emacs for navigation in both terminal and Evil maps.")
+
+(cl-loop for (key binding) on codex-sidebar--native-bindings by #'cddr
+         do (define-key codex-sidebar-terminal-mode-map key binding))
+(define-key codex-sidebar-terminal-mode-map [left] codex-sidebar--empty-left-key)
 
 (define-minor-mode codex-sidebar-terminal-mode
   "Show open thread tabs and provide Codex-specific terminal keys."
@@ -3022,7 +3279,15 @@ Keep Meta keys and terminal-frame escape sequences intact."
 
 (with-eval-after-load 'evil
   (advice-add 'evil-esc :before-until #'codex-sidebar--decode-bracket)
+  (apply #'evil-define-minor-mode-key '(normal insert visual) 'codex-sidebar-terminal-mode
+         codex-sidebar--native-bindings)
+  (evil-define-minor-mode-key 'insert 'codex-sidebar-terminal-mode
+    [left] codex-sidebar--empty-left-key)
   (evil-define-minor-mode-key 'normal 'codex-sidebar--reader-source
+    "gf" #'codex-sidebar-open-link
+    [f3] #'isearch-forward
+    (kbd "C-c C-o") #'codex-sidebar-open-link
+    (kbd "C-/") #'codex-sidebar-open
     "i" #'codex-sidebar-response-insert
     "q" #'codex-sidebar-response-quit
     (kbd "TAB") #'org-cycle
@@ -3040,7 +3305,7 @@ Keep Meta keys and terminal-frame escape sequences intact."
     [f18] #'codex-sidebar-open
     ;; Use the same end position as the terminal, without Evil's extra
     ;; inclusive character at the end of a mouse selection.
-    [drag-mouse-1] #'codex-sidebar--mouse-drag
+    [drag-mouse-1] #'mouse-set-region
     (kbd "M-k") #'codex-sidebar-search
     (kbd "C-d") #'evil-scroll-down (kbd "C-u") #'evil-scroll-up
     (kbd "C-f") #'evil-scroll-page-down (kbd "C-b") #'evil-scroll-page-up)
@@ -3080,6 +3345,7 @@ Keep Meta keys and terminal-frame escape sequences intact."
   ;; A streaming redraw moves the terminal cursor.  In normal state
   ;; navigate the transcript itself, independently of reply jumps.
   (evil-define-minor-mode-key 'normal 'codex-sidebar-terminal-mode
+    "gf" #'codex-sidebar-open-link
     "gr" #'codex-sidebar-read-response
     "q" '(menu-item "" codex-sidebar--end-reading :filter
           (lambda (cmd) (and (codex-sidebar--copying-p) cmd)))
@@ -3251,6 +3517,7 @@ server, local project flags or a local working directory for a remote root."
                          (t codex-sidebar-remote-endpoint)))
          (args (append (unless fresh '("resume")) (list "--cd" root)
                        (when endpoint (list "--remote" endpoint))
+                       (unless codex-sidebar-cli-workspace '("--disable" "tui_workspace"))
                        (unless profile codex-sidebar-cli-arguments)
                        (unless fresh (list (gethash "id" thread))))))
     (if (and profile (not relay)) (codex-sidebar--ssh-command profile args t)
@@ -3503,10 +3770,13 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (princ "Thread navigation\n\n")
     (princ "M-k         Find a conversation by title, project or SSH host\n")
     (princ "Caps / F18  Switch between the sidebar and the originating panel\n")
+    (princ "C-/         Focus the Emacs sidebar (also ← at the agents hint)\n")
+    (princ "C-c C-o / gf Open a link or choose one. Click to visit a file beside the thread\n")
+    (princ "F3          Search this buffer in Emacs\n")
     (princ "Shift-Tab   Open a queued question at ⇧← to answer, otherwise send Shift-Tab\n")
     (princ "M-[ / M-]   Previous / next tab (also C-[ / C-])\n")
     (princ "M-↑ / M-↓   Previous / next message, then scroll with j and k\n")
-    (princ "C-c r / gr   Read response (also Esc after a message jump)\n")
+    (princ "C-t / gr    Read response (also C-c r or Esc after a message jump)\n")
     (princ "Evil copy    v/V select, C-d/C-u scroll, y copy, i type, q return\n")
     (princ "gg V G y     Copy a whole saved message in the response view\n")
     (princ "Evil normal  j/k lines, C-d/C-u half pages, C-f/C-b pages, gg/G top/bottom\n")

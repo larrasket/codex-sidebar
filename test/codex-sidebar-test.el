@@ -655,7 +655,8 @@
                                (insert-file-contents args-file)
                                (split-string (buffer-string) "\n" t))
                              (list "resume" "--cd" (codex-sidebar--directory root)
-                                   "--remote" "unix://" "--profile" "two words; $HOME" id)))
+                                   "--remote" "unix://" "--disable" "tui_workspace"
+                                   "--profile" "two words; $HOME" id)))
               ;; Changing the backend must not disturb an existing chat.
               (let ((codex-sidebar-terminal-backend 'vterm))
                 (codex-sidebar--open-thread thread)
@@ -830,7 +831,8 @@
                          (setq buffer (current-buffer))
                          (should (equal (cons codex-sidebar-executable args)
                                         (codex-sidebar--ssh-command
-                                         profile '("resume" "--cd" "/srv/Team Work" "--remote" "unix://" "id") t))))))
+                                         profile '("resume" "--cd" "/srv/Team Work" "--remote" "unix://"
+                                                   "--disable" "tui_workspace" "id") t))))))
               (codex-sidebar--launch thread "/srv/Team Work" nil)
               (should-not codex-sidebar--relay))
           (when (buffer-live-p buffer) (kill-buffer buffer)))))))
@@ -921,7 +923,7 @@
                 (should (process-live-p codex-sidebar--relay))
                 (should (equal argv (list codex-sidebar-executable "resume" "--cd" "/srv/Team Work"
                                           "--remote" (concat "unix://" (process-contact codex-sidebar--relay :service))
-                                          "same")))
+                                          "--disable" "tui_workspace" "same")))
                 (should (equal codex-sidebar-thread-id (cons profile "same")))
                 (should-not (equal default-directory "/srv/Team Work"))
                 (should-error (codex-sidebar-attach-file "local.txt") :type 'user-error)
@@ -1951,7 +1953,7 @@
           (funcall (key-binding [drag-mouse-1]) last-command-event))
         (should (equal clipboard '("Latest")))))))
 
-(ert-deftest codex-sidebar-mouse-copies-even-when-the-terminal-tracks-the-drag ()
+(ert-deftest codex-sidebar-native-drag-keeps-selection-out-of-the-pty ()
   (codex-sidebar-test--with-replies
     (ghostel-write-output "\e[?1000h\e[?1006h" t)
     (let* ((beg (save-excursion (goto-char (point-min)) (search-forward "• Latest") (line-beginning-position)))
@@ -1961,12 +1963,154 @@
            (interprogram-cut-function (lambda (text &rest _) (push text clipboard))))
       (funcall (key-binding [down-mouse-1]) press)
       (should-not clipboard)
-      (should (bound-and-true-p ghostel--mouse-drag-button))
-      (codex-sidebar-test--drag beg end)
       (should-not (bound-and-true-p ghostel--mouse-drag-button))
+      (codex-sidebar-test--drag beg end)
+      (codex-sidebar-test--await-input data "")
       (should (equal clipboard '("Latest")))
       (should (equal (car kill-ring) "Latest"))
       (should (string-match-p "unsent draft" (buffer-string))))))
+
+(ert-deftest codex-sidebar-native-link-click-opens-the-file-without-terminal-input ()
+  (codex-sidebar-test--with-replies
+    (let ((file (expand-file-name "draft notes.md" directory))
+          (win (selected-window)))
+      (with-temp-file file (insert "Line one\nLine two\n"))
+      (unwind-protect
+          (progn
+            (ghostel-write-output
+             (concat "\e[?1000h\e[?1006h\e[2J\e[1;1HSee \e]8;;file://"
+                     (system-name) directory "/draft%20notes.md#L2C3\e\\"
+                     "four messages\e]8;;\e\\ here.\r\n> unsent draft") t)
+            (codex-sidebar-test--await-screen "four messages")
+            (dolist (state '(insert normal visual))
+              (evil-change-state state)
+              (should (eq (key-binding (kbd "C-/")) #'codex-sidebar-open))
+              (should (eq (key-binding (kbd "C-c C-o")) #'codex-sidebar-open-link))
+              (let* ((pos (save-excursion (goto-char (point-min)) (search-forward "four")))
+                     (start (list win pos '(44 . 12) 10)))
+                (should (get-text-property pos 'ghostel-link-id))
+                (should (eq (key-binding [down-mouse-1] nil nil pos) #'codex-sidebar--mouse-press))
+                (dolist (button '(down-mouse-1 mouse-1))
+                  (let ((last-command-event (list button start)))
+                    (funcall (key-binding (vector button) nil nil pos) last-command-event))))
+              (should (equal (buffer-file-name) file))
+              (should (= (line-number-at-pos) 2))
+              (should (= (current-column) 2))
+              (should (eq (window-buffer win) buffer))
+              (select-window win)
+              (should (eq evil-state state))
+              (should (string-match-p "unsent draft" (buffer-string)))
+              (should-not (bound-and-true-p ghostel--mouse-drag-button))
+              (codex-sidebar-test--await-input data "")))
+        (when-let* ((buf (find-buffer-visiting file))) (kill-buffer buf))))))
+
+(ert-deftest codex-sidebar-native-link-in-plain-terminal-and-org-reader ()
+  (codex-sidebar-test--with-replies
+    (let ((file (expand-file-name "draft.md" directory))
+          (win (selected-window)))
+      (with-temp-file file (insert "Draft\n"))
+      (unwind-protect
+          (progn
+            (ghostel-write-output
+             (concat "\e[2J\e[1;1HOpenAI Codex (v0.180.0)\r\n"
+                     "See four messages (draft.md) here.\r\n> unsent draft") t)
+            (codex-sidebar-test--await-screen "four messages")
+            (should (equal (codex-sidebar--link-choices) '("draft.md")))
+            (execute-kbd-macro (kbd "C-c C-o"))
+            (should (equal (buffer-file-name) file))
+            (select-window win)
+            (let ((reader (get-buffer-create " *codex-test-native-reader*")))
+              (setq codex-sidebar--reader reader)
+              (switch-to-buffer reader)
+              (codex-sidebar--setup-reader buffer nil)
+              (let ((inhibit-read-only t))
+                (insert "[[file:draft.md][four messages]]"))
+              (goto-char (point-min))
+              (search-forward "four")
+              (should (eq (key-binding "gf") #'codex-sidebar-open-link))
+              (org-open-at-point)
+              (should (equal (buffer-file-name) file))
+              (should (eq (window-buffer win) reader)))
+            (codex-sidebar-test--await-input data ""))
+        (when-let* ((buf (find-buffer-visiting file))) (kill-buffer buf))
+        (with-current-buffer buffer (codex-sidebar--discard-reader))))))
+
+(ert-deftest codex-sidebar-native-left-only-opens-emacs-at-the-agents-hint ()
+  (codex-sidebar-test--with-replies
+    (let ((left (key-binding [left])))
+      (ghostel-write-output
+       (encode-coding-string "\e[2J\e[21;1H› Ask Codex to do anything\r\n  ← for agents · ? for shortcuts" 'utf-8) t)
+      (codex-sidebar-test--await-screen "for agents")
+      (should (eq (key-binding [left]) #'codex-sidebar-open))
+      (should (eq (key-binding (kbd "C-t")) #'codex-sidebar-read-response))
+      (should (eq (key-binding [f3]) #'isearch-forward))
+      (ghostel-write-output "\e[2J\e[21;1H> a real draft" t)
+      (codex-sidebar-test--await-screen "a real draft")
+      (should (eq (key-binding [left]) left))
+      (codex-sidebar-test--await-input data ""))))
+
+(ert-deftest codex-sidebar-native-label-without-terminal-url-uses-the-source-reply ()
+  (codex-sidebar-test--with-replies
+    (let ((reply (codex-sidebar-test--response-page "Here are [four messages](notes/draft.md) to review."))
+          callback opened)
+      (cl-letf (((symbol-function 'codex-sidebar--request-for)
+                 (lambda (profile method params receive &optional _failure)
+                   (should-not profile)
+                   (should (equal method "thread/turns/list"))
+                   (should (equal (alist-get 'threadId params) "copy"))
+                   (setq callback receive)))
+                ((symbol-function 'codex-sidebar--visit-link) (lambda (url) (setq opened url))))
+        (dolist (label '("\e[4mfour messages\e[0m" "four messages (notes/draft.md)"))
+          (ghostel-write-output (concat "\e[2J\e[1;1HHere are " label " to review.") t)
+          (codex-sidebar-test--await-screen "four messages")
+          (let* ((pos (save-excursion (goto-char (point-min)) (search-forward "four")))
+                 (start (list (selected-window) pos '(72 . 10) 10)))
+            (setq callback nil opened nil)
+            (dolist (button '(down-mouse-1 mouse-1))
+              (funcall (key-binding (vector button) nil nil pos) (list button start)))
+            (should callback)
+            (funcall callback reply)
+            (should (equal opened "notes/draft.md"))
+            (setq opened nil)
+            (ghostel-write-output "\e[2J\e[1;1HNew subject" t)
+            (codex-sidebar-test--await-screen "New subject")
+            (funcall callback reply)
+            (should-not opened)))
+        (codex-sidebar-test--await-input data "")))))
+
+(ert-deftest codex-sidebar-native-picker-selects-a-url-without-inserting-it ()
+  (codex-sidebar-test--with-replies
+    (let ((link "https://example.org/guide") visited)
+      (ghostel-write-output
+       (concat "\e[2J\e[1;1HSee (draft.md) and \e]8;;" link "\e\\"
+               "the guide\e]8;;\e\\.\r\n> unsent draft") t)
+      (codex-sidebar-test--await-screen "the guide")
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (_prompt choices &rest _)
+                   (should (member "draft.md" choices))
+                   (should (member link choices))
+                   link))
+                ((symbol-function 'browse-url) (lambda (url) (setq visited url))))
+        (codex-sidebar-open-link)
+        (should (equal visited link)))
+      (codex-sidebar-test--await-input data ""))))
+
+(ert-deftest codex-sidebar-native-link-respects-the-ssh-profile-and-rejects-foreign-hosts ()
+  (with-temp-buffer
+    (setq codex-sidebar-project-root "/srv/project/"
+          codex-sidebar-thread-id (cons '("Lab" :host "dev@build") "one"))
+    (let (opened)
+      (cl-letf (((symbol-function 'file-regular-p) (lambda (_) t))
+                ((symbol-function 'find-file-other-window) (lambda (file) (setq opened file))))
+        (codex-sidebar--visit-link "docs/notes.md")
+        (should (equal opened "/ssh:dev@build:/srv/project/docs/notes.md"))
+        (codex-sidebar--visit-link "file:///srv/notes.md")
+        (should (equal opened "/ssh:dev@build:/srv/notes.md"))
+        (setq opened nil codex-sidebar-thread-id "local")
+        (dolist (bad '("file://other.invalid/tmp/test" "/ssh:other.invalid:/foo"
+                       "file:///%73sh:other.invalid:/foo" "elisp:(message)" "javascript:test"))
+          (should-error (codex-sidebar--visit-link bad) :type 'user-error))
+        (should-not opened)))))
 
 (ert-deftest codex-sidebar-caps-lock-only-in-focused-codex-windows ()
   (let ((codex-sidebar--caps-process (make-pipe-process :name "caps" :noquery t))
