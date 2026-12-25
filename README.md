@@ -124,6 +124,9 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 | `C-c ]` / `C-c [` | Next / previous thread, wrapping at the ends |
 | `gt` / `gT` in Evil normal state | Next / previous thread |
 | `M-↑` / `M-↓` | Previous / next message |
+| `C-c r` or Evil normal `gr` | Move the cursor into the highlighted message or latest visible reply |
+| `Esc` after a message jump | Read the highlighted message with Evil |
+| `v` / `V` in Evil normal state | Select characters / lines in the response |
 | `j` / `k` in Evil normal state | Scroll down / up by line, including counts such as `5k` |
 | `C-b` / `C-f` in Evil normal state | Page up / down |
 | `gg` / `G` in Evil normal state | First message / follow the latest output |
@@ -135,7 +138,7 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 
 Direct `C-[` requires graphical Emacs with Evil's Escape decoding active
 (`evil-intercept-esc` set to `always` before Evil starts, as in Doom).
-Physical Escape keeps its existing behavior. Use `C-c [` on text terminals.
+Use `C-c [` on text terminals.
 
 On a Mac with Command mapped to Meta, press `⌘↑` repeatedly to move
 back through replies and prompts. Press `⌘↓` to move forward. One more
@@ -156,6 +159,23 @@ command. Press `C-c ↓` to return directly to the live prompt.
 
 These keys apply only in Codex terminals. They scroll the full-screen
 CLI's own transcript or, with `--no-alt-screen`, Emacs history.
+
+### Copying from a response with Evil
+
+Press `C-c r` from the composer, or `gr` in normal state. To choose an earlier
+message, press `⌘↑` until it is highlighted and then `Esc`. The cursor lands
+on the message text. Move with regular Evil motions, search with `/`, or
+use `yiw` to copy a word. Press `v` to select characters or `V` to select
+lines, extend the selection, then press `y`. For example, `V j y` copies two
+lines. The yank omits the terminal colors and two-column message margin.
+
+Copy mode holds the displayed text still while Codex continues working.
+In the full-screen CLI, scroll to the passage first. Only the current screen
+is available for selection. With native scrollback you can select across
+screens. After yanking, press `i` to type in your draft or `q` to resume
+live scrolling in normal state.
+
+### Attachments
 
 Use the attachment shortcuts at the Codex prompt. On macOS, `C-c C-v` uses
 the system pasteboard to identify Finder file URLs or a clipboard image.
@@ -286,11 +306,11 @@ in Evil or `g` in plain Emacs. The default history limit is 500 threads.
 
 ## Local usage and pace
 
-The sidebar and thread mode lines show how your **local** Codex usage
+Only the sidebar mode line shows how your **local** Codex usage
 compares with spreading 100% evenly across the current allowance window.
 
 ```text
-60% used  50% ideal  10pp over  3d 12h left
+60% used 50% ideal 10pp over 3d 12h
 ```
 
 Here, half of a seven-day window has elapsed. Usage is 10 percentage
@@ -309,9 +329,7 @@ If Codex omits the duration or reset, the mode line skips the estimate.
 The sidebar reads `account/rateLimits/read` from the local Codex server and
 listens for usage changes. It checks again every five minutes or at the next
 reset while polling is active. Use `gr` in Evil or `g` in plain Emacs to
-refresh manually. SSH tabs show the same local usage. Remote usage is never
-requested or displayed. Terminal mode lines use Emacs's `mode-line-misc-info`
-segment, which is included in Doom's main modeline.
+refresh manually. The sidebar never requests or displays remote usage.
 
 ## Notifications
 

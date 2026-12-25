@@ -20,9 +20,11 @@
 (require 'projectile)
 (declare-function evil-define-minor-mode-key "evil-core" (state mode key def &rest bindings))
 (declare-function evil-normalize-keymaps "evil-core" (&optional state))
+(declare-function evil-normal-state "evil-states" (&optional arg))
 (declare-function evil-set-initial-state "evil-core" (mode state))
 (declare-function evil-define-key* "evil-core" (state keymap key def &rest bindings))
 (declare-function vterm-mode "vterm")
+(declare-function vterm-copy-mode "vterm" (&optional arg))
 (declare-function vterm--sentinel "vterm")
 (defvar vterm-shell)
 (defvar vterm-exit-functions)
@@ -34,6 +36,8 @@
 (declare-function ghostel-send-string "ghostel" (string &optional raw))
 (declare-function ghostel-paste-string "ghostel" (string))
 (declare-function ghostel-alt-screen-p "ghostel" ())
+(declare-function ghostel-copy-mode "ghostel" (&optional sticky))
+(declare-function ghostel-readonly-exit "ghostel" ())
 (declare-function vterm-send-string "vterm" (string &optional paste-p))
 (defvar ghostel-kill-buffer-on-exit)
 (defvar ghostel-buffer-name-function)
@@ -1032,17 +1036,6 @@ FORCE bypasses the cache.  Never connect or send a thread ID for this read."
                       (t "Usage unavailable"))
             " ")))
 
-(defun codex-sidebar--terminal-usage (enable)
-  "Add or remove the usage segment locally, retaining other mode-line items."
-  (let ((segment '(:eval (codex-sidebar--usage-mode-line))))
-    (if enable
-        (unless (member segment mode-line-misc-info)
-          (setq-local mode-line-misc-info (cons segment mode-line-misc-info)))
-      (when (member segment mode-line-misc-info)
-        (setq-local mode-line-misc-info (remove segment mode-line-misc-info))
-        (when (equal mode-line-misc-info (default-value 'mode-line-misc-info))
-          (kill-local-variable 'mode-line-misc-info))))))
-
 (defun codex-sidebar--poll ()
   "Refresh visible history and hosts with open terminals being monitored."
   (when (and (not (active-minibuffer-window)) (> codex-sidebar-refresh-interval 0))
@@ -1984,15 +1977,82 @@ Default to the current tab.  Honor the terminal's normal kill queries."
 
 (defun codex-sidebar--check-reply-scroll ()
   "Restore ordinary input on the first command unrelated to scrolling."
-  (unless (memq this-command '(codex-sidebar-previous-message codex-sidebar-next-message))
+  (unless (memq this-command '(codex-sidebar-previous-message codex-sidebar-next-message
+                               codex-sidebar-read-response))
     (codex-sidebar--cancel-reply-jump)
-    (codex-sidebar--clear-message))
-  (unless (or (memq this-command '(codex-sidebar-previous-message codex-sidebar-next-message
-                                   codex-sidebar-scroll-line-down codex-sidebar-scroll-line-up
-                                   codex-sidebar-scroll-down codex-sidebar-scroll-up
-                                   digit-argument universal-argument evil-digit-argument))
-              (memq (event-basic-type last-command-event) '(wheel-up wheel-down mouse-4 mouse-5)))
-    (codex-sidebar--reply-scroll-mode -1)))
+    (codex-sidebar--clear-message)
+    (unless (or (memq this-command '(codex-sidebar-scroll-line-down codex-sidebar-scroll-line-up
+                                     codex-sidebar-scroll-down codex-sidebar-scroll-up
+                                     digit-argument universal-argument evil-digit-argument))
+                (memq (event-basic-type last-command-event) '(wheel-up wheel-down mouse-4 mouse-5)))
+      (codex-sidebar--reply-scroll-mode -1))))
+
+(defun codex-sidebar--copying-p ()
+  "Whether this terminal has frozen its display for selection."
+  (or (eq (bound-and-true-p ghostel--input-mode) 'copy)
+      (bound-and-true-p vterm-copy-mode)))
+
+(defun codex-sidebar--response-position ()
+  "Find the highlighted message or latest visible reply, past the gutter."
+  (save-excursion
+    (if-let* ((start (or (and codex-sidebar--message-overlay
+                               (overlay-start codex-sidebar--message-overlay))
+                          (codex-sidebar--reply-start))))
+        (progn (goto-char start) (forward-char 1))
+      ;; A long answer may fill the screen with only continuation lines.
+      (goto-char (point-min))
+      (when (eq (char-after) ?›) (forward-line 1)))
+    (skip-chars-forward " \t\n")
+    (point)))
+
+(defun codex-sidebar-read-response (&optional position)
+  "Put point in the response for motions, visual selection and yanking.
+Use POSITION if supplied, otherwise the selected message or latest reply.
+Freeze only the displayed terminal.  The underlying turn keeps running."
+  (interactive)
+  (let ((position (or position (codex-sidebar--response-position))))
+    (codex-sidebar--cancel-reply-jump)
+    (codex-sidebar--reply-scroll-mode -1)
+    (unless (codex-sidebar--copying-p)
+      (cond ((derived-mode-p 'ghostel-mode) (ghostel-copy-mode))
+            ((derived-mode-p 'vterm-mode) (vterm-copy-mode 1))
+            (t (user-error "Select a Codex terminal"))))
+    (when (and (bound-and-true-p evil-local-mode)
+               (not (eq (bound-and-true-p evil-state) 'normal)))
+      (evil-normal-state))
+    (goto-char position)
+    (when (bound-and-true-p evil-local-mode)
+      (message "Read response   v/V select   y copy   i type   q resume"))))
+
+(defun codex-sidebar--end-reading ()
+  "Resume display updates without sending input to Codex."
+  (interactive)
+  (when (codex-sidebar--copying-p)
+    (cond ((derived-mode-p 'ghostel-mode) (ghostel-readonly-exit))
+          ((derived-mode-p 'vterm-mode) (vterm-copy-mode -1)))))
+
+(defun codex-sidebar--before-visual ()
+  "Place point before Evil sets the anchor of a new selection."
+  (when (and (memq this-command '(evil-visual-char evil-visual-line evil-visual-block))
+             (eq (bound-and-true-p evil-state) 'normal)
+             (not (codex-sidebar--copying-p))
+             (derived-mode-p 'ghostel-mode 'vterm-mode))
+    ;; A search or jump can already have placed point above the composer.
+    ;; In that case start the selection exactly there.
+    (codex-sidebar-read-response
+     (and (not codex-sidebar--reply-scroll-mode)
+          (save-excursion (forward-line 1) (re-search-forward "^›\\(?:[ \t]\\|$\\)" nil t))
+          (point)))))
+
+(defun codex-sidebar--copy-text (original beg end delete)
+  "Strip the two-column Codex gutter from complete rows copied via ORIGINAL.
+Leave a partial first row alone and retain indentation inside the gutter."
+  (if (or delete (not (codex-sidebar--copying-p)))
+      (funcall original beg end delete)
+    (let ((whole (save-excursion (goto-char (min beg end)) (bolp)))
+          (text (substring-no-properties (funcall original beg end delete))))
+      (replace-regexp-in-string
+       (if whole "^[•› ] " "\n[•› ] ") (if whole "" "\n") text t t))))
 
 (defun codex-sidebar-top ()
   "Show the beginning of the transcript without interrupting the turn."
@@ -2006,6 +2066,7 @@ Default to the current tab.  Honor the terminal's normal kill queries."
 (defun codex-sidebar-bottom ()
   "Return to the latest output and follow the conversation."
   (interactive)
+  (codex-sidebar--end-reading)
   (codex-sidebar--cancel-reply-jump)
   (codex-sidebar--reply-scroll-mode -1)
   (if (codex-sidebar--scrollback-p)
@@ -2111,6 +2172,7 @@ Both lists run in travel order.  Adjacent pages deliberately overlap."
 
 (defun codex-sidebar--move-message (forward)
   "Move one message FORWARD, or back one message if nil."
+  (codex-sidebar--end-reading)
   (if codex-sidebar--reply-timer
       (setq codex-sidebar--message-queue (nconc codex-sidebar--message-queue (list forward)))
     (codex-sidebar--step-message forward)))
@@ -2184,6 +2246,7 @@ Never block Emacs while waiting for a terminal redraw or an SSH round trip."
 (defun codex-sidebar-last-reply ()
   "Show the latest reply from the beginning and scroll with j and k."
   (interactive)
+  (codex-sidebar--end-reading)
   (codex-sidebar--cancel-reply-jump)
   (if (codex-sidebar--scrollback-p)
       (let ((start (or (codex-sidebar--reply-start) (user-error "No reply in scrollback"))))
@@ -2326,6 +2389,7 @@ Leave the prompt in the composer for review."
     (define-key map (kbd "M-<down>") #'codex-sidebar-next-message)
     (define-key map (kbd "C-<tab>") #'codex-sidebar-oldest-unread)
     (define-key map (kbd "C-c <up>") #'codex-sidebar-last-reply)
+    (define-key map (kbd "C-c r") #'codex-sidebar-read-response)
     (define-key map (kbd "C-c <down>") #'codex-sidebar-bottom)
     (define-key map (kbd "C-c <left>") #'codex-sidebar-back)
     (define-key map (kbd "C-c <right>") #'codex-sidebar-forward)
@@ -2344,11 +2408,17 @@ Leave the prompt in the composer for review."
 (define-minor-mode codex-sidebar-terminal-mode
   "Show open thread tabs and provide Codex-specific terminal keys."
   :lighter nil
-  (codex-sidebar--terminal-usage codex-sidebar-terminal-mode)
   (if codex-sidebar-terminal-mode
       (progn
+        (add-hook 'pre-command-hook #'codex-sidebar--before-visual -10 t)
+        (add-hook 'evil-insert-state-entry-hook #'codex-sidebar--end-reading 10 t)
+        (add-function :around (local 'filter-buffer-substring-function) #'codex-sidebar--copy-text)
         (add-hook 'window-buffer-change-functions #'codex-sidebar--remember-tab nil t)
         (add-hook 'window-selection-change-functions #'codex-sidebar--remember-tab nil t))
+    (remove-hook 'pre-command-hook #'codex-sidebar--before-visual t)
+    (remove-hook 'evil-insert-state-entry-hook #'codex-sidebar--end-reading t)
+    (remove-function (local 'filter-buffer-substring-function) #'codex-sidebar--copy-text)
+    (codex-sidebar--end-reading)
     (remove-hook 'window-selection-change-functions #'codex-sidebar--remember-tab t)
     (codex-sidebar--cancel-reply-jump)
     (codex-sidebar--reply-scroll-mode -1)
@@ -2376,6 +2446,11 @@ Keep Meta keys and terminal-frame escape sequences intact."
              (equal (vconcat (this-single-command-keys)) [27]))
     [codex-sidebar-previous]))
 
+(defun codex-sidebar--live-key (command)
+  "Use COMMAND only while live, leaving Evil's native motions in copy mode."
+  (list 'menu-item "" command :filter
+        (lambda (cmd) (unless (codex-sidebar--copying-p) cmd))))
+
 (with-eval-after-load 'evil
   (advice-add 'evil-esc :before-until #'codex-sidebar--decode-bracket)
   ;; Named minor-mode bindings precede terminal passthrough maps regardless
@@ -2385,6 +2460,7 @@ Keep Meta keys and terminal-frame escape sequences intact."
     (kbd "M-<down>") #'codex-sidebar-next-message
     (kbd "C-<tab>") #'codex-sidebar-oldest-unread
     (kbd "C-c <up>") #'codex-sidebar-last-reply
+    (kbd "C-c r") #'codex-sidebar-read-response
     (kbd "C-c <down>") #'codex-sidebar-bottom
     (kbd "C-c <left>") #'codex-sidebar-back
     (kbd "C-c <right>") #'codex-sidebar-forward
@@ -2398,22 +2474,28 @@ Keep Meta keys and terminal-frame escape sequences intact."
     [backtab] #'codex-sidebar-open
     (kbd "<tab>") #'codex-sidebar-send-tab
     [S-tab] #'codex-sidebar-open
-    (kbd "C-y") #'codex-sidebar-scroll-line-up
-    (kbd "C-e") #'codex-sidebar-scroll-line-down
-    (kbd "C-u") #'codex-sidebar-scroll-up
-    (kbd "C-d") #'codex-sidebar-scroll-down)
+    (kbd "C-y") (codex-sidebar--live-key #'codex-sidebar-scroll-line-up)
+    (kbd "C-e") (codex-sidebar--live-key #'codex-sidebar-scroll-line-down)
+    (kbd "C-u") (codex-sidebar--live-key #'codex-sidebar-scroll-up)
+    (kbd "C-d") (codex-sidebar--live-key #'codex-sidebar-scroll-down))
   (evil-define-minor-mode-key '(normal insert) 'codex-sidebar--reply-scroll-mode
+    (kbd "<escape>") #'codex-sidebar-read-response
     "j" #'codex-sidebar-scroll-line-down
     "k" #'codex-sidebar-scroll-line-up)
   ;; A streaming redraw moves the terminal cursor.  In normal state
   ;; navigate the transcript itself, independently of reply jumps.
   (evil-define-minor-mode-key 'normal 'codex-sidebar-terminal-mode
-    "j" #'codex-sidebar-scroll-line-down
-    "k" #'codex-sidebar-scroll-line-up
-    "gg" #'codex-sidebar-top
-    "G" #'codex-sidebar-bottom
-    (kbd "C-b") #'codex-sidebar-scroll-page-up
-    (kbd "C-f") #'codex-sidebar-scroll-page-down
+    "gr" #'codex-sidebar-read-response
+    "q" '(menu-item "" codex-sidebar--end-reading :filter
+          (lambda (cmd) (and (codex-sidebar--copying-p) cmd)))
+    (kbd "<escape>") '(menu-item "" codex-sidebar--end-reading :filter
+                       (lambda (cmd) (and (codex-sidebar--copying-p) cmd)))
+    "j" (codex-sidebar--live-key #'codex-sidebar-scroll-line-down)
+    "k" (codex-sidebar--live-key #'codex-sidebar-scroll-line-up)
+    "gg" (codex-sidebar--live-key #'codex-sidebar-top)
+    "G" (codex-sidebar--live-key #'codex-sidebar-bottom)
+    (kbd "C-b") (codex-sidebar--live-key #'codex-sidebar-scroll-page-up)
+    (kbd "C-f") (codex-sidebar--live-key #'codex-sidebar-scroll-page-down)
     "gt" #'codex-sidebar-next-tab
     "gT" #'codex-sidebar-previous-tab))
 
@@ -2819,6 +2901,8 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (princ "Shift-Tab   Switch between the sidebar and the originating panel\n")
     (princ "M-[ / M-]   Previous / next tab (also C-[ / C-])\n")
     (princ "M-↑ / M-↓   Previous / next message, then scroll with j and k\n")
+    (princ "C-c r / gr   Read response (also Esc after a message jump)\n")
+    (princ "Evil copy    v/V select, y copy, i type, q resume live scrolling\n")
     (princ "Evil normal  j/k lines, C-d/C-u half pages, C-f/C-b pages, gg/G top/bottom\n")
     (princ "C-c ↑ / ↓   Start of latest reply / bottom\n")
     (princ "Ctrl+Tab    Open oldest unread thread\n")

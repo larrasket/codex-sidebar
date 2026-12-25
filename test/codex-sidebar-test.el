@@ -11,7 +11,8 @@
 
 (defmacro codex-sidebar-test--isolated (&rest body)
   (declare (indent 0))
-  `(let* ((directory (make-temp-file "codex-sidebar-test-" t))
+  ;; macOS may expose /private/var through /var.  Compare canonical roots.
+  `(let* ((directory (file-truename (make-temp-file "codex-sidebar-test-" t)))
           (codex-sidebar-state-file (expand-file-name "state.eld" directory))
           (codex-sidebar-remotes nil) (codex-sidebar--ssh-states (make-hash-table :test #'equal))
           (codex-sidebar--process nil) (codex-sidebar--ready nil)
@@ -281,20 +282,20 @@
         (delete-process local)
         (delete-process remote)))))
 
-(ert-deftest codex-sidebar-usage-segment-is-buffer-local-and-reversible ()
-  (let ((old (default-value 'mode-line-misc-info)))
-    (with-temp-buffer
-      (let ((before mode-line-misc-info))
-        (codex-sidebar-terminal-mode 1)
-        (codex-sidebar-terminal-mode 1)
-        (should (= 1 (cl-count '(:eval (codex-sidebar--usage-mode-line))
-                               mode-line-misc-info :test #'equal)))
-        (should (equal (default-value 'mode-line-misc-info) old))
+(ert-deftest codex-sidebar-usage-appears-only-once-in-the-sidebar ()
+  (let ((segment '(:eval (codex-sidebar--usage-mode-line))))
+    (dolist (id '("local" (("Build" :host "dev") . "remote")))
+      (with-temp-buffer
+        (setq-local codex-sidebar-thread-id id
+                    mode-line-misc-info '("existing"))
+        (dotimes (_ 2) (codex-sidebar-terminal-mode 1))
+        (should (equal mode-line-misc-info '("existing")))
+        (should-not (member segment mode-line-format))
         (codex-sidebar-terminal-mode -1)
-        (should (equal mode-line-misc-info before))))
+        (should (equal mode-line-misc-info '("existing")))))
     (with-temp-buffer
       (codex-sidebar-mode)
-      (should (member '(:eval (codex-sidebar--usage-mode-line)) mode-line-format)))))
+      (should (= 1 (cl-count segment mode-line-format :test #'equal))))))
 
 (ert-deftest codex-sidebar-rpc-errors-reach-caller-and-release-request ()
   (codex-sidebar-test--isolated
@@ -1681,6 +1682,100 @@
             (when-let* ((process (get-buffer-process buffer)))
               (set-process-query-on-exit-flag process nil))
             (kill-buffer buffer)))))))
+
+(defmacro codex-sidebar-test--with-replies (&rest body)
+  "Run BODY on two replies in a real terminal with an unsent draft."
+  (declare (indent 0))
+  `(progn
+     (skip-unless (and (locate-library "ghostel-module") (require 'evil-ghostel nil t)))
+     (codex-sidebar-test--isolated
+       (let* ((codex-sidebar-executable (expand-file-name "test-cli" directory))
+              (codex-sidebar-terminal-backend 'ghostel)
+              (codex-sidebar-project-open-hook nil)
+              (interprogram-cut-function nil) (interprogram-paste-function nil)
+              (kill-ring nil) (kill-ring-yank-pointer nil)
+              (data (expand-file-name "input" directory)) buffer)
+         (with-temp-file codex-sidebar-executable
+           (insert "#!/bin/sh\nstty raw -echo\n"
+                   "printf '\\033[?1049h› Question\\r\\n• First answer\\r\\n  second line\\r\\n"
+                   "› Again\\r\\n• Latest answer\\r\\n    indented\\r\\n› unsent draft'\n"
+                   "exec cat > input\n"))
+         (set-file-modes codex-sidebar-executable #o700)
+         (save-window-excursion
+           (unwind-protect
+               (progn
+                 (codex-sidebar--open-thread (codex-sidebar-test--thread "copy" directory))
+                 (setq buffer (current-buffer))
+                 (codex-sidebar-test--await-screen "unsent draft")
+                 (evil-local-mode 1)
+                 (evil-ghostel-mode 1)
+                 (evil-ghostel-toggle-send-escape 3)
+                 (evil-insert-state)
+                 ,@body)
+             (when (buffer-live-p buffer)
+               (when-let* ((process (get-buffer-process buffer)))
+                 (set-process-query-on-exit-flag process nil))
+               (kill-buffer buffer))))))))
+
+(ert-deftest codex-sidebar-evil-copy-jumps-to-the-highlighted-reply-and-resumes-input ()
+  (codex-sidebar-test--with-replies
+    (execute-kbd-macro (kbd "M-<up> M-<up> M-<up> <escape>"))
+    (should (evil-normal-state-p))
+    (should (looking-at-p "First answer"))
+    (execute-kbd-macro (kbd "w v e y"))
+    (should (equal (car kill-ring) "answer"))
+    (execute-kbd-macro (kbd "j ^ y i w"))
+    (should (equal (car kill-ring) "second"))
+    (execute-kbd-macro (kbd "i j k"))
+    (should (evil-insert-state-p))
+    (should (string-match-p "unsent draft" (buffer-string)))
+    (codex-sidebar-test--await-input data "jk")))
+
+(ert-deftest codex-sidebar-evil-copy-visual-from-prompt-keeps-code-indentation ()
+  (codex-sidebar-test--with-replies
+    (execute-kbd-macro (kbd "<escape> V j y"))
+    (should (equal (car kill-ring) "Latest answer\n  indented\n"))
+    (execute-kbd-macro (kbd "q"))
+    (should (eq (key-binding "j") #'codex-sidebar-scroll-line-down))
+    (execute-kbd-macro (kbd "M-<up> M-<up> M-<up> v e y"))
+    (should (equal (car kill-ring) "First"))
+    (codex-sidebar-test--await-input data "")))
+
+(ert-deftest codex-sidebar-evil-copy-keeps-a-manual-jump-inside-the-response ()
+  (codex-sidebar-test--with-replies
+    (execute-kbd-macro (kbd "<escape>"))
+    ;; Point placed by a search or a jump command, away from the composer.
+    (search-backward "second")
+    (execute-kbd-macro (kbd "v e y"))
+    (should (equal (car kill-ring) "second"))
+    (execute-kbd-macro (kbd "q g r y i w"))
+    (should (equal (car kill-ring) "Latest"))
+    (codex-sidebar-test--await-input data "")))
+
+(ert-deftest codex-sidebar-evil-copy-mid-reply-without-a-visible-marker ()
+  (codex-sidebar-test--with-replies
+    (ghostel-write-output
+     (encode-coding-string
+      "\e[2J\e[H› Pinned\r\n  \e[32mcontinuation\e[0m text\r\n› unsent draft" 'utf-8) t)
+    (codex-sidebar-test--await-screen "continuation")
+    (execute-kbd-macro (kbd "C-c r v e y"))
+    (should (equal (car kill-ring) "continuation"))
+    (should-not (text-properties-at 0 (car kill-ring)))
+    (execute-kbd-macro (kbd "i v V"))
+    (codex-sidebar-test--await-input data "vV")))
+
+(ert-deftest codex-sidebar-evil-copy-holds-the-selection-across-a-terminal-redraw ()
+  (codex-sidebar-test--with-replies
+    (execute-kbd-macro (kbd "C-c r v e"))
+    (should (evil-visual-state-p))
+    ;; Simulate new output from the CLI after the selection is made.
+    (ghostel-write-output (encode-coding-string "\e[5;1H• Newest answer\e[7;15H" 'utf-8) t)
+    (accept-process-output nil .1)
+    (execute-kbd-macro "y")
+    (should (equal (car kill-ring) "Latest"))
+    (execute-kbd-macro (kbd "<escape>"))
+    (codex-sidebar-test--await-screen "Newest answer")
+    (codex-sidebar-test--await-input data "")))
 
 (ert-deftest codex-sidebar-evil-page-scroll-uses-emacs-for-native-scrollback ()
   (save-window-excursion
