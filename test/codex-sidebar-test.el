@@ -193,10 +193,22 @@
     (should-not (string-match-p "·" (concat text tip)))
     (let* ((later (codex-sidebar--usage-text (list week) (+ now 86400) t))
            (details (get-text-property 0 'help-echo later)))
-      (should (equal "60% used 64% ideal 4pp under 2d 12h" later))
-      (should (eq 'success (get-text-property (string-match "4pp" later) 'face later)))
+      (should (equal "60% used 64% ideal +8% today 2d 12h" later))
+      (should-not (string-match-p "pp under" later))
       (should (string-match-p "71.4% by midnight" details))
       (should (string-match-p "11.4 percentage points under" details)))))
+
+(ert-deftest codex-sidebar-usage-todays-share-fits-narrow-sidebars ()
+  (let* ((now (floor (float-time (encode-time 0 0 12 4 6 2030))))
+         (week (codex-sidebar-test--quota 10080 60 (+ now (* 84 3600))))
+         (text (codex-sidebar--usage-text (list week) now t 20))
+         (soon (codex-sidebar-test--quota 300 65 (+ now 3600))))
+    (should (string-match-p (regexp-quote "+5.7% today") text))
+    (should (equal "+5.7% today" (codex-sidebar--usage-text (list week) now t 13)))
+    (should (<= (+ 2 (string-width text)) 20))
+    (should (string-match-p "3d 12h" (get-text-property 0 'help-echo text)))
+    (should (equal "65% used 80% ideal 35% left 1h"
+                   (codex-sidebar--usage-text (list soon) now t)))))
 
 (ert-deftest codex-sidebar-usage-shows-used-and-next-local-reset ()
   (let* ((now (floor (float-time (encode-time 0 0 9 4 6 2030))))
@@ -1716,6 +1728,145 @@
                (when-let* ((process (get-buffer-process buffer)))
                  (set-process-query-on-exit-flag process nil))
                (kill-buffer buffer))))))))
+
+(defun codex-sidebar-test--response-page (text &optional next)
+  (codex-sidebar-test--object
+   "nextCursor" next "data"
+   (list (codex-sidebar-test--object
+          "items" (list (codex-sidebar-test--object "type" "agentMessage" "text" text))))))
+
+(ert-deftest codex-sidebar-evil-reads-across-screens-even-if-visual-started-before-the-read ()
+  (codex-sidebar-test--with-replies
+    (let* ((codex-sidebar--ready t)
+           (reply (concat "Latest answer\n  indented\n"
+                          (mapconcat (lambda (i) (format "line %d" i)) (number-sequence 1 120) "\n")))
+           sent view)
+      (setq codex-sidebar--process (make-pipe-process :name "codex-test-reader" :noquery t))
+      (cl-letf (((symbol-function 'codex-sidebar--send)
+                 (lambda (request _process) (setq sent request))))
+        (execute-kbd-macro (kbd "M-<up> <escape> V j"))
+        (should (evil-visual-state-p))
+        (should (equal (alist-get 'method sent) "thread/turns/list"))
+        (should (equal (alist-get 'threadId (alist-get 'params sent)) "copy"))
+        (codex-sidebar--dispatch
+         (codex-sidebar-test--object "id" (alist-get 'id sent)
+                                     "result" (codex-sidebar-test--response-page reply))
+         codex-sidebar--process)
+        (setq view (window-buffer))
+        (should-not (eq view buffer))
+        (should (buffer-local-value 'buffer-read-only view))
+        (with-current-buffer view
+          (should (evil-visual-state-p))
+          (should (= 2 (line-number-at-pos evil-visual-point))))
+        (execute-kbd-macro (kbd "C-d C-d C-d"))
+        (should (> (line-number-at-pos) (window-body-height)))
+        (execute-kbd-macro (kbd "G y"))
+        (should (equal (car kill-ring) (concat reply "\n")))
+        (execute-kbd-macro (kbd "i j k"))
+        (should (eq (window-buffer) buffer))
+        (should-not (buffer-live-p view))
+        (should (evil-insert-state-p))
+        (codex-sidebar-test--await-input data "jk")))))
+
+(ert-deftest codex-sidebar-evil-reads-the-highlighted-message-from-an-earlier-page ()
+  (codex-sidebar-test--with-replies
+    (let ((codex-sidebar--ready t) requests)
+      (setq codex-sidebar--process (make-pipe-process :name "codex-test-history" :noquery t))
+      (cl-letf (((symbol-function 'codex-sidebar--request-for)
+                 (lambda (profile _method params success &optional _failure)
+                   (push (list profile params success) requests))))
+        (execute-kbd-macro (kbd "M-<up> M-<up> M-<up> <escape>"))
+        (should requests)
+        (funcall (nth 2 (car requests))
+                 (codex-sidebar-test--response-page "Latest answer" "previous-page"))
+        (should (equal (alist-get 'cursor (cadar requests)) "previous-page"))
+        (let ((answer (concat "**First answer**\nsecond line\n" (make-string 80 ?\n) "Older ending")))
+          (funcall (nth 2 (car requests)) (codex-sidebar-test--response-page answer))
+          (execute-kbd-macro (kbd "V G y"))
+          (should (equal (car kill-ring) (concat answer "\n"))))
+        (execute-kbd-macro "q")
+        (should (eq (window-buffer) buffer))
+        (should (evil-normal-state-p))
+        (codex-sidebar-test--await-input data "")))))
+
+(ert-deftest codex-sidebar-evil-reads-remote-progress-then-jumps-back-to-the-prompt ()
+  (codex-sidebar-test--with-replies
+    (let* ((profile codex-sidebar-test--remote)
+           (codex-sidebar-remotes (list profile))
+           (remote (make-pipe-process :name "codex-test-remote-reader" :noquery t))
+           (answer (concat "Latest answer\n  indented\n" (make-string 66 ?\n) "Still working"))
+           sent)
+      (unwind-protect
+          (cl-letf (((symbol-function 'codex-sidebar--send)
+                     (lambda (request process) (push (cons process request) sent))))
+            (remhash codex-sidebar-thread-id codex-sidebar--terminals)
+            (setq codex-sidebar-thread-id (cons profile "remote"))
+            (puthash codex-sidebar-thread-id buffer codex-sidebar--terminals)
+            (setf (codex-sidebar--ssh-process (codex-sidebar--ssh-state profile)) remote)
+            (process-put remote 'codex-ready t)
+            (process-put remote 'codex-remote profile)
+            (execute-kbd-macro (kbd "M-<up> <escape>"))
+            (should (eq remote (caar sent)))
+            (should (equal "remote" (alist-get 'threadId (alist-get 'params (cdar sent)))))
+            (codex-sidebar--dispatch
+             (codex-sidebar-test--object
+              "id" (alist-get 'id (cdar sent))
+              "result" (codex-sidebar-test--object
+                        "data" (list (codex-sidebar-test--object
+                                      "id" "active" "status" "inProgress" "items" nil))))
+             remote)
+            (should (eq remote (caar sent)))
+            (should (equal "thread/items/list" (alist-get 'method (cdar sent))))
+            (should (equal "active" (alist-get 'turnId (alist-get 'params (cdar sent)))))
+            (codex-sidebar--dispatch
+             (codex-sidebar-test--object
+              "id" (alist-get 'id (cdar sent))
+              "result" (codex-sidebar-test--object
+                        "data" (list (codex-sidebar-test--object
+                                      "item" (codex-sidebar-test--object
+                                              "type" "agentMessage" "text" answer)))))
+             remote)
+            (execute-kbd-macro (kbd "g g V C-f G y"))
+            (should (equal (car kill-ring) (concat answer "\n")))
+            (execute-kbd-macro (kbd "M-<up>"))
+            (should (eq buffer (window-buffer)))
+            (should (equal (line-number-at-pos (overlay-start codex-sidebar--message-overlay)) 4))
+            (codex-sidebar-test--await-input data ""))
+        (delete-process remote)))))
+
+(ert-deftest codex-sidebar-evil-reading-keeps-a-word-selection-inside-a-long-reply ()
+  (codex-sidebar-test--with-replies
+    (let ((codex-sidebar--ready t) deliver)
+      (setq codex-sidebar--process (make-pipe-process :name "codex-test-word" :noquery t))
+      (cl-letf (((symbol-function 'codex-sidebar--request-for)
+                 (lambda (_profile _method _params success &optional _failure)
+                   (setq deliver success))))
+        (execute-kbd-macro (kbd "<escape>"))
+        (search-backward "line")
+        (execute-kbd-macro (kbd "v e"))
+        (should deliver)
+        (funcall deliver (codex-sidebar-test--response-page
+                          (concat "First answer\nsecond line\n" (make-string 60 ?\n) "Last line")))
+        (execute-kbd-macro "y")
+        (should (equal (car kill-ring) "line"))
+        (execute-kbd-macro (kbd "G y y"))
+        (should (equal (car kill-ring) "Last line\n"))
+        (execute-kbd-macro "q")
+        (should (eq (window-buffer) buffer))))))
+
+(ert-deftest codex-sidebar-evil-reading-ignores-a-late-reply-after-returning-to-input ()
+  (codex-sidebar-test--with-replies
+    (let ((codex-sidebar--ready t) deliver)
+      (setq codex-sidebar--process (make-pipe-process :name "codex-test-late" :noquery t))
+      (cl-letf (((symbol-function 'codex-sidebar--request-for)
+                 (lambda (_profile _method _params success &optional _failure)
+                   (setq deliver success))))
+        (execute-kbd-macro (kbd "C-c r i"))
+        (should deliver)
+        (funcall deliver (codex-sidebar-test--response-page "Latest answer\n  indented\nMore"))
+        (should (eq (window-buffer) buffer))
+        (should (evil-insert-state-p))
+        (codex-sidebar-test--await-input data "")))))
 
 (ert-deftest codex-sidebar-evil-copy-jumps-to-the-highlighted-reply-and-resumes-input ()
   (codex-sidebar-test--with-replies

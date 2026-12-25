@@ -4,11 +4,12 @@ A project and thread sidebar for Codex CLI conversations in Emacs with Ghostel o
 The sidebar shows Pinned, Recents, Projects and optional SSH hosts. It uses the Codex app’s
 project names and order when the local server supplies them.
 
-Thread history stays on the machine running Codex. A background client connects to Codex's
+Codex stores thread history on the machine running the session. A background client connects to its
 shared app-server daemon over its local WebSocket proxy. It reads metadata and
 tracks threads started by a normal `codex` terminal. Saved threads reopen with
-`codex resume` in the selected terminal. No separate inference client, copied
-transcripts, SQLite scraping, or API key is needed beyond normal Codex CLI login.
+`codex resume` in the selected terminal. Reading a response fetches message
+text on demand. No separate inference client, local history database, SQLite
+scraping, or API key is needed beyond normal Codex CLI login.
 
 ## Requirements
 
@@ -169,11 +170,20 @@ use `yiw` to copy a word. Press `v` to select characters or `V` to select
 lines, extend the selection, then press `y`. For example, `V j y` copies two
 lines. The yank omits the terminal colors and two-column message margin.
 
-Copy mode holds the displayed text still while Codex continues working.
-In the full-screen CLI, scroll to the passage first. Only the current screen
-is available for selection. With native scrollback you can select across
-screens. After yanking, press `i` to type in your draft or `q` to resume
-live scrolling in normal state.
+In the full-screen CLI, selection starts immediately on the displayed text.
+The sidebar looks up the matching message on the thread's own server and
+opens its saved Markdown in a temporary, read-only **Response** buffer.
+You can start selecting while the message loads. Use `C-d` / `C-u` for half
+pages and `C-f` / `C-b` for full pages, including in visual state. Use
+`gg V G y` to copy the entire response. Press `i` to return to your draft
+or `q` to resume live scrolling. Both release the temporary buffer.
+
+The reader takes a snapshot so ongoing work cannot move the selection.
+It checks up to 96 recent turns via `thread/turns/list` and can also read
+progress messages from the current turn via `thread/items/list`. If the
+server is disconnected, the text has not yet been saved, or the visible
+line cannot be matched, terminal copy mode stays available on the current
+screen. With native scrollback, Evil uses the existing Emacs history.
 
 ### Attachments
 
@@ -306,15 +316,24 @@ in Evil or `g` in plain Emacs. The default history limit is 500 threads.
 
 ## Local usage and pace
 
-The sidebar and thread mode lines show how your **local** Codex usage
-compares with spreading 100% evenly across the current allowance window.
+Both mode lines compare **local** Codex usage with spreading 100% evenly
+across the current allowance window. The sidebar shows how much more
+you can use by local midnight at an even pace from now until reset.
+
+```text
+60% used 50% ideal +5.7% today 3d 12h
+```
+
+If the allowance resets before midnight, the sidebar shows the remaining
+percentage instead. The thread mode line keeps the difference from ideal
+in percentage points.
 
 ```text
 60% used  50% ideal  10pp over  3d 12h left
 ```
 
 Here, half of a seven-day window has elapsed. Usage is 10 percentage
-points above the ideal for this moment. The mode line rounds to whole
+points above the ideal for this moment. The thread mode line rounds to whole
 percentages and shows `over`, `under` or `on pace`. With less than a day
 left, the countdown switches to hours and minutes.
 

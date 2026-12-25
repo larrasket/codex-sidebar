@@ -7,7 +7,7 @@
 
 ;;; Commentary:
 ;; A project/thread sidebar backed by Codex app-server metadata.  Conversations
-;; run in Ghostel or vterm buffers.  No transcripts or credentials are copied.
+;; run in Ghostel or vterm buffers.  Selected responses are read on demand.
 ;; Entry point: `codex-sidebar-open'.
 
 ;;; Code:
@@ -21,6 +21,16 @@
 (declare-function evil-define-minor-mode-key "evil-core" (state mode key def &rest bindings))
 (declare-function evil-normalize-keymaps "evil-core" (&optional state))
 (declare-function evil-normal-state "evil-states" (&optional arg))
+(declare-function evil-local-mode "evil-core" (&optional arg))
+(declare-function evil-insert-state "evil-states" (&optional arg))
+(declare-function evil-visual-type "evil-states" (&optional selection))
+(declare-function evil-visual-make-selection "evil-states" (mark point &optional type message))
+(declare-function evil-scroll-up "evil-commands" (count))
+(declare-function evil-scroll-down "evil-commands" (count))
+(declare-function evil-scroll-page-up "evil-commands" (count))
+(declare-function evil-scroll-page-down "evil-commands" (count))
+(defvar evil-visual-mark)
+(defvar evil-visual-point)
 (declare-function evil-set-initial-state "evil-core" (mode state))
 (declare-function evil-define-key* "evil-core" (state keymap key def &rest bindings))
 (declare-function vterm-mode "vterm")
@@ -898,17 +908,26 @@ end run"
         ((< gap 0) (propertize (format "%dpp under" (- gap)) 'face 'success))
         (t "on pace")))
 
+(defun codex-sidebar--midnight (now)
+  "Return the next local midnight after NOW, including daylight saving changes."
+  (pcase-let ((`(,_ ,_ ,_ ,day ,month ,year . ,_) (decode-time now)))
+    (float-time (encode-time 0 0 0 (1+ day) month year))))
+
+(defun codex-sidebar--today-share (window now)
+  "Share of WINDOW's allowance available from NOW to midnight at an even pace."
+  (let ((left (max 0 (- 100 (gethash "usedPercent" window))))
+        (seconds (- (gethash "resetsAt" window) now)))
+    (* left (min 1.0 (/ (- (codex-sidebar--midnight now) now) seconds)))))
+
 (defun codex-sidebar--usage-today (window now left)
   "Compare today's target with the actual budget LEFT in WINDOW at NOW."
-  ;; Count the time to local midnight, including daylight saving changes.
-  (pcase-let* ((`(,_ ,_ ,_ ,day ,month ,year . ,_) (decode-time now))
-               (midnight (float-time (encode-time 0 0 0 (1+ day) month year)))
-               (reset (gethash "resetsAt" window)))
+  (let ((midnight (codex-sidebar--midnight now))
+        (reset (gethash "resetsAt" window)))
     (when (< midnight reset)
       (let* ((target (codex-sidebar--usage-ideal window midnight))
              (gap (- (gethash "usedPercent" window) target))
              (remaining (- reset now))
-             (today (* left (/ (- midnight now) remaining))))
+             (today (codex-sidebar--today-share window now)))
         (concat
          (format "  %.1f%% by midnight (%s)" target
                  (if (< (abs gap) 0.05) "on target"
@@ -933,9 +952,9 @@ end run"
        (concat (format "\nEven pace  %.1f%% now" ideal)
                (codex-sidebar--usage-today window now left))))))
 
-(defun codex-sidebar--usage-summary (window goal countdown many compact)
+(defun codex-sidebar--usage-summary (window goal countdown many compact budget)
   "Format WINDOW with optional GOAL and COUNTDOWN for the mode line.
-MANY includes a duration label.  COMPACT shortens the sidebar display."
+MANY includes a duration label.  COMPACT shows today's BUDGET in the sidebar."
   (let* ((used (gethash "usedPercent" window))
          (space (if (or compact many) " " "  ")))
     (concat
@@ -944,15 +963,15 @@ MANY includes a duration label.  COMPACT shortens the sidebar display."
      (when goal
        (concat (if (and many compact) (format "/%d%%" goal)
                  (concat space (format "%d%% ideal" goal)))
-               space (codex-sidebar--usage-gap (- used goal))))
+               space (or budget (codex-sidebar--usage-gap (- used goal)))))
      (when countdown
        (if many (concat " ↻" countdown)
          (concat space countdown (unless compact " left")))))))
 
-(defun codex-sidebar--usage-text (windows now &optional compact)
+(defun codex-sidebar--usage-text (windows now &optional compact width)
   "Show local usage against an even pace and count down to the next reset.
 With two active WINDOWS, show pace for the longer window and mark the
-earliest reset.  Omit expired data at NOW.  COMPACT fits the sidebar."
+earliest reset.  Omit expired data at NOW.  COMPACT fits the sidebar WIDTH."
   (let (active next paced)
     (dolist (window windows)
       (let ((reset (codex-sidebar--get window "resetsAt"))
@@ -966,17 +985,37 @@ earliest reset.  Omit expired data at NOW.  COMPACT fits the sidebar."
                                          (gethash "windowDurationMins" paced))))
             (setq paced window)))))
     (when active
-      (let ((many (cdr active)) (space (if compact " " "  ")) labels details)
+      (let* ((many (cdr active)) (space (if compact " " "  "))
+             (budget
+              (when (and compact paced)
+                (let ((share (codex-sidebar--today-share paced now)))
+                  (propertize
+                   (if (<= (gethash "resetsAt" paced) (codex-sidebar--midnight now))
+                       (format "%d%% left" share)
+                     (format "+%s%% today" (string-remove-suffix ".0" (format "%.1f" share))))
+                   'face 'mode-line-emphasis))))
+             labels details)
         (dolist (window active)
           (let* ((ideal (codex-sidebar--usage-ideal window now))
                  (goal (and (eq window paced) (round ideal)))
                  (countdown (when (eq window next)
                               (codex-sidebar--usage-countdown (- (gethash "resetsAt" window) now)))))
             (push (codex-sidebar--usage-details window now ideal) details)
-            (push (codex-sidebar--usage-summary window goal countdown many compact) labels)))
-        (propertize (string-join labels space)
-                    'help-echo (concat "Local Codex usage (pp = percentage points)\n"
-                                       (string-join details "\n\n")))))))
+            (push (codex-sidebar--usage-summary window goal countdown many compact
+                                               (and goal budget)) labels)))
+        (let ((text (string-join labels space))
+              (available (- (or width 40) 2)))
+          (when (and budget (> (string-width text) available))
+            (setq text (concat (format "%d%% " (gethash "usedPercent" paced)) budget))
+            (when (> (string-width text) available) (setq text budget))
+            (when-let* ((reset (and next (gethash "resetsAt" next)))
+                        (unit (car (split-string (codex-sidebar--usage-countdown (- reset now))))))
+              (when (<= (+ 1 (string-width text) (string-width unit)) available)
+                (setq text (concat text " " unit)))))
+          (propertize text
+                      'help-echo (concat (if compact "Local Codex usage\n"
+                                           "Local Codex usage (pp = percentage points)\n")
+                                         (string-join details "\n\n"))))))))
 
 (defun codex-sidebar--store-usage (process limits &optional partial)
   "Cache only the two local usage windows, merging sparse PARTIAL updates."
@@ -1026,7 +1065,7 @@ FORCE bypasses the cache.  Never connect or send a thread ID for this read."
          (live (and codex-sidebar--ready (process-live-p process)))
          (usage (and live (codex-sidebar--usage-text
                            (process-get process 'codex-usage) (float-time)
-                           (derived-mode-p 'codex-sidebar-mode)))))
+                           (derived-mode-p 'codex-sidebar-mode) (window-total-width)))))
     (concat " " (cond (usage
                        ;; Escaping literal percents otherwise leaves gaps in the tooltip.
                        (propertize (string-replace "%" "%%" usage)
@@ -1746,6 +1785,7 @@ Keep the current view on error."
 (defvar codex-sidebar--tab-counter 0)
 (defvar-local codex-sidebar--tab-order nil)
 (defvar-local codex-sidebar--old-tab-line nil)
+(defvar-local codex-sidebar--reader-source nil)
 
 (defun codex-sidebar--chat-buffers ()
   "List live threads in opening order, even after draft IDs change."
@@ -1834,7 +1874,7 @@ Keep the current view on error."
                                  :key #'codex-sidebar--thread-key)
            for title = (concat (when profile (concat (car profile) " · "))
                                (codex-sidebar--title thread))
-           for selected = (eq buffer (current-buffer))
+           for selected = (eq buffer (or codex-sidebar--reader-source (current-buffer)))
            for root = (buffer-local-value 'codex-sidebar-project-root buffer)
            collect `((buffer . ,buffer)
                      (close . ,(apply-partially #'codex-sidebar-close-tab buffer))
@@ -2003,6 +2043,195 @@ Default to the current tab.  Honor the terminal's normal kill queries."
   (or (eq (bound-and-true-p ghostel--input-mode) 'copy)
       (bound-and-true-p vterm-copy-mode)))
 
+;; An alternate screen holds one viewport, even in terminal copy mode.
+;; Use it immediately, then open the matching saved message as ordinary
+;; buffer text.  Never insert history into the terminal emulator's grid.
+(defvar-local codex-sidebar--read-token nil)
+(defvar-local codex-sidebar--reader nil)
+(defvar-local codex-sidebar--reader-row nil)
+
+(define-derived-mode codex-sidebar-response-mode special-mode "Response"
+  "Select text across a saved response.  Press i to type or q to return."
+  (buffer-disable-undo)
+  (visual-line-mode 1)
+  (setq-local evil-respect-visual-line-mode t
+              tab-line-tabs-function #'codex-sidebar--tabs
+              tab-line-format '(:eval (codex-sidebar--format-tabs))))
+
+(defun codex-sidebar--discard-reader ()
+  "Release this terminal's temporary response text."
+  (when (buffer-live-p codex-sidebar--reader)
+    (kill-buffer codex-sidebar--reader))
+  (setq codex-sidebar--reader nil))
+
+(defun codex-sidebar-response-quit ()
+  "Return to the original live terminal in normal state."
+  (interactive)
+  (let ((source codex-sidebar--reader-source)
+        (switch-to-buffer-obey-display-actions nil))
+    (if (not (buffer-live-p source)) (kill-buffer (current-buffer))
+      (switch-to-buffer source)
+      (codex-sidebar--discard-reader))))
+
+(defun codex-sidebar-response-insert ()
+  "Return directly to the unsent draft."
+  (interactive)
+  (codex-sidebar-response-quit)
+  (when (bound-and-true-p codex-sidebar-terminal-mode) (evil-insert-state)))
+
+(defun codex-sidebar--reader-navigation (command)
+  "Return a binding that runs COMMAND on the original terminal."
+  (lambda ()
+    (interactive)
+    (let ((row codex-sidebar--reader-row))
+      (codex-sidebar-response-quit)
+      (when (bound-and-true-p codex-sidebar-terminal-mode)
+        (when (memq command '(codex-sidebar-previous-message codex-sidebar-next-message))
+          (when-let* ((match (cl-find row (codex-sidebar--message-rows nil)
+                                     :key #'cdr :test #'equal)))
+            (codex-sidebar--highlight-message (car match))))
+        (call-interactively command)))))
+
+(defun codex-sidebar--reader-plain (text)
+  "Ignore Markdown punctuation, case and wrapping when locating TEXT."
+  (downcase (replace-regexp-in-string "[^[:alnum:]]" "" text)))
+
+(defun codex-sidebar--reader-item (item)
+  "Return only the plain message content from a turn summary ITEM."
+  (pcase (gethash "type" item)
+    ("agentMessage" (gethash "text" item))
+    ("userMessage"
+     (mapconcat (lambda (part) (or (gethash "text" part) ""))
+                (gethash "content" item) "\n"))))
+
+(defun codex-sidebar--reader-match (items role anchor)
+  "Find ANCHOR in newest-first ITEMS.  ROLE is nil for a continuation."
+  (cl-loop for item in items
+           when (equal (gethash "type" item) (or role "agentMessage"))
+           thereis
+           (let* ((text (codex-sidebar--reader-item item))
+                  (plain (and text (codex-sidebar--reader-plain text)))
+                  (offset (and plain (string-match (regexp-quote anchor) plain))))
+             (when (and offset (or (not role) (zerop offset)))
+               (cons text offset)))))
+
+(defun codex-sidebar--reader-index (start pos offset)
+  "Map terminal POS to a character count from START plus saved OFFSET."
+  (+ offset (length (codex-sidebar--reader-plain
+                     (buffer-substring-no-properties start (max start pos))))))
+
+(defun codex-sidebar--reader-point (index)
+  "Find the position of alphanumeric character INDEX in the saved message."
+  (goto-char (point-min))
+  (if (re-search-forward "[[:alnum:]]" nil t (1+ index))
+      (1- (point))
+    (point-max)))
+
+(defun codex-sidebar--show-response (start match)
+  "Expand the frozen screen at START to MATCH, carrying any visual selection."
+  (let* ((source (current-buffer))
+         (row (save-excursion
+                (goto-char start)
+                (string-trim-right
+                 (buffer-substring-no-properties (line-beginning-position) (line-end-position)))))
+         (visual (eq (bound-and-true-p evil-state) 'visual))
+         (type (and visual (evil-visual-type)))
+         (cursor (if visual (marker-position evil-visual-point) (point)))
+         (mark (and visual (marker-position evil-visual-mark)))
+         (offset (cdr match))
+         (at (codex-sidebar--reader-index start cursor offset))
+         (from (and mark (codex-sidebar--reader-index start mark offset)))
+         (switch-to-buffer-obey-display-actions nil))
+    ;; Do not steal a selection which has already crossed into another message.
+    (unless (save-excursion
+              (goto-char (min start cursor (or mark cursor)))
+              (re-search-forward "^[•›] " (max start cursor (or mark cursor)) t))
+      (when visual (evil-normal-state))
+      (codex-sidebar--end-reading)
+      (codex-sidebar--discard-reader)
+      (setq codex-sidebar--reader (generate-new-buffer "*Codex response*"))
+      (add-hook 'kill-buffer-hook #'codex-sidebar--discard-reader nil t)
+      (switch-to-buffer codex-sidebar--reader)
+      (codex-sidebar-response-mode)
+      (setq codex-sidebar--reader-source source codex-sidebar--reader-row row)
+      (let ((inhibit-read-only t)) (insert (car match)))
+      (set-buffer-modified-p nil)
+      (unless (bound-and-true-p evil-local-mode) (evil-local-mode 1))
+      (evil-normal-state)
+      (if from
+          (evil-visual-make-selection (codex-sidebar--reader-point from)
+                                      (codex-sidebar--reader-point at) type)
+        (goto-char (codex-sidebar--reader-point at)))
+      (message "Full message   v/V select   y copy   i type   q return"))))
+
+(defun codex-sidebar--read-saved-response ()
+  "Expand a single-screen selection asynchronously, using its own server."
+  (let* ((source (current-buffer)) (window (selected-window))
+         (key codex-sidebar-thread-id) (profile (car-safe key))
+         (id (if profile (cdr key) key))
+         (role (pcase (char-after (line-beginning-position))
+                 (?• "agentMessage") (?› "userMessage")))
+         (start (save-excursion
+                  (beginning-of-line)
+                  (when role (forward-char 1))
+                  (skip-chars-forward " \t")
+                  (point)))
+         (line (buffer-substring-no-properties start (line-end-position)))
+         (anchor (truncate-string-to-width (codex-sidebar--reader-plain line) 48))
+         (token (gensym)))
+    (setq codex-sidebar--read-token token)
+    (when (and (stringp id) (not (string-prefix-p "pending:" id))
+               (not (string-empty-p anchor))
+               (if profile (codex-sidebar--ssh-ready-p profile)
+                 (and codex-sidebar--ready (process-live-p codex-sidebar--process))))
+      (cl-labels
+          ((receive (callback)
+             ;; A late SSH result must never take focus or replace a new selection.
+             (lambda (result)
+               (when (and (eq window (selected-window)) (eq source (window-buffer window))
+                          (eq source (codex-sidebar--live-buffer key)))
+                 (with-current-buffer source
+                   (when (and (eq token codex-sidebar--read-token) (codex-sidebar--copying-p)
+                              (memq (bound-and-true-p evil-state) '(normal visual)))
+                     (funcall callback (codex-sidebar--get result "data")
+                              (codex-sidebar--get result "nextCursor")))))))
+           (progress (turn-id resume)
+             ;; Summaries can omit commentary from the current turn.  Defer
+             ;; command output and images instead of downloading tool logs.
+             (codex-sidebar--request-for
+              profile "thread/items/list"
+              `((threadId . ,id) (turnId . ,turn-id) (limit . 48) (sortDirection . "desc")
+                (deferImages . t) (deferOutput . ((commandExecution . t) (mcpToolCall . t))))
+              (receive
+               (lambda (entries _next)
+                 (let ((items (mapcar (lambda (entry) (gethash "item" entry)) entries)))
+                   (if-let* ((match (codex-sidebar--reader-match items role anchor)))
+                       (codex-sidebar--show-response start match)
+                     (funcall resume)))))
+              (receive (lambda (_data _next) (funcall resume)))))
+           (page (cursor remaining)
+             (codex-sidebar--request-for
+              profile "thread/turns/list"
+              `((threadId . ,id) (limit . 12) (sortDirection . "desc")
+                (itemsView . "summary") (deferImages . t)
+                ,@(when cursor (list (cons 'cursor cursor))))
+              (receive
+               (lambda (turns next)
+                 (let* ((items (cl-loop for turn in turns append (reverse (gethash "items" turn))))
+                        (match (codex-sidebar--reader-match items role anchor))
+                        (active (and (not cursor) (car turns)
+                                     (equal (gethash "status" (car turns)) "inProgress")
+                                     (gethash "id" (car turns))))
+                        (resume (lambda ()
+                                  (when (and next (> remaining 1) (not (equal cursor next)))
+                                    (page next (1- remaining))))))
+                   (cond (match (codex-sidebar--show-response start match))
+                         (active (progress active resume))
+                         (t (funcall resume))))))
+              ;; Older servers and unsaved replies retain native copy mode.
+              #'ignore)))
+        (page nil 8)))))
+
 (defun codex-sidebar--response-position ()
   "Find the highlighted message or latest visible reply, past the gutter."
   (save-excursion
@@ -2021,7 +2250,7 @@ Default to the current tab.  Honor the terminal's normal kill queries."
 Use POSITION if supplied, otherwise the selected message or latest reply.
 Freeze only the displayed terminal.  The underlying turn keeps running."
   (interactive)
-  (let ((position (or position (codex-sidebar--response-position))))
+  (let ((target (or position (codex-sidebar--response-position))))
     (codex-sidebar--cancel-reply-jump)
     (codex-sidebar--reply-scroll-mode -1)
     (unless (codex-sidebar--copying-p)
@@ -2031,13 +2260,16 @@ Freeze only the displayed terminal.  The underlying turn keeps running."
     (when (and (bound-and-true-p evil-local-mode)
                (not (eq (bound-and-true-p evil-state) 'normal)))
       (evil-normal-state))
-    (goto-char position)
+    (goto-char target)
     (when (bound-and-true-p evil-local-mode)
-      (message "Read response   v/V select   y copy   i type   q resume"))))
+      (message "Read response   v/V select   y copy   i type   q resume")
+      (unless (codex-sidebar--scrollback-p)
+        (codex-sidebar--read-saved-response)))))
 
 (defun codex-sidebar--end-reading ()
   "Resume display updates without sending input to Codex."
   (interactive)
+  (setq codex-sidebar--read-token nil)
   (when (codex-sidebar--copying-p)
     (cond ((derived-mode-p 'ghostel-mode) (ghostel-readonly-exit))
           ((derived-mode-p 'vterm-mode) (vterm-copy-mode -1)))))
@@ -2453,7 +2685,7 @@ Leave the prompt in the composer for review."
   "Decode a literal Ctrl-[ before Evil turns it into Escape.
 Graphical Emacs reports a physical Escape as a distinct function key.
 Keep Meta keys and terminal-frame escape sequences intact."
-  (when (and (bound-and-true-p codex-sidebar-terminal-mode)
+  (when (and (or (bound-and-true-p codex-sidebar-terminal-mode) codex-sidebar--reader-source)
              (display-graphic-p)
              (equal (vconcat (this-single-command-keys)) [27]))
     [codex-sidebar-previous]))
@@ -2465,6 +2697,22 @@ Keep Meta keys and terminal-frame escape sequences intact."
 
 (with-eval-after-load 'evil
   (advice-add 'evil-esc :before-until #'codex-sidebar--decode-bracket)
+  (evil-set-initial-state 'codex-sidebar-response-mode 'normal)
+  (evil-define-key* 'normal codex-sidebar-response-mode-map
+    "i" #'codex-sidebar-response-insert
+    "q" #'codex-sidebar-response-quit
+    "gt" (codex-sidebar--reader-navigation #'codex-sidebar-next-tab)
+    "gT" (codex-sidebar--reader-navigation #'codex-sidebar-previous-tab)
+    (kbd "<escape>") #'codex-sidebar-response-quit)
+  (dolist (key '("M-<up>" "M-<down>" "C-c <up>" "C-c <down>" "<backtab>" "<S-tab>"
+                 "C-<tab>" "M-[" "M-]" "<codex-sidebar-previous>" "C-]" "C-c w"
+                 "C-c <left>" "C-c <right>" "C-c !" "C-c [" "C-c ]"))
+    (evil-define-key* 'normal codex-sidebar-response-mode-map
+      (kbd key) (codex-sidebar--reader-navigation
+                 (lookup-key codex-sidebar-terminal-mode-map (kbd key)))))
+  (evil-define-key* '(normal visual) codex-sidebar-response-mode-map
+    (kbd "C-d") #'evil-scroll-down (kbd "C-u") #'evil-scroll-up
+    (kbd "C-f") #'evil-scroll-page-down (kbd "C-b") #'evil-scroll-page-up)
   ;; Named minor-mode bindings precede terminal passthrough maps regardless
   ;; of whether evil-ghostel was autoloaded before or after the sidebar.
   (evil-define-minor-mode-key '(normal insert) 'codex-sidebar-terminal-mode
@@ -2914,7 +3162,8 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (princ "M-[ / M-]   Previous / next tab (also C-[ / C-])\n")
     (princ "M-↑ / M-↓   Previous / next message, then scroll with j and k\n")
     (princ "C-c r / gr   Read response (also Esc after a message jump)\n")
-    (princ "Evil copy    v/V select, y copy, i type, q resume live scrolling\n")
+    (princ "Evil copy    v/V select, C-d/C-u scroll, y copy, i type, q return\n")
+    (princ "gg V G y     Copy a whole saved message in the response view\n")
     (princ "Evil normal  j/k lines, C-d/C-u half pages, C-f/C-b pages, gg/G top/bottom\n")
     (princ "C-c ↑ / ↓   Start of latest reply / bottom\n")
     (princ "Ctrl+Tab    Open oldest unread thread\n")
