@@ -741,7 +741,7 @@ Keep the current view on error."
       (when-let* ((p (codex-sidebar--project-for thread projects)))
         (push thread (gethash (plist-get p :root) groups))))
     (insert (codex-sidebar--columns
-             (propertize "Codex" 'face 'bold)
+             (propertize codex-sidebar--status 'face 'bold)
              (propertize (format "%d working  %d waiting" working waiting) 'face 'shadow))
             "\n")
     (codex-sidebar--row
@@ -772,8 +772,7 @@ Keep the current view on error."
                           '(:kind picker :group projects) 'font-lock-function-name-face)
       (dolist (p projects)
         (codex-sidebar--project-rows p (nreverse (gethash (plist-get p :root) groups)))))
-    (insert "\n" (propertize (concat "  " codex-sidebar--status "\n"
-                                    "  TAB fold  n new  p project  s sort\n"
+    (insert "\n" (propertize (concat "  TAB fold  n new  p project  s sort\n"
                                     "  / search  r rename  a archive  q hide\n") 'face 'shadow))))
 
 (defun codex-sidebar--render ()
