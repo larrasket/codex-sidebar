@@ -1132,6 +1132,118 @@
                        (buffer-string)))))
     (should (equal actual expected))))
 
+(ert-deftest codex-sidebar-latest-reply-in-scrollback-ignores-list-bullets ()
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (let ((codex-sidebar-cli-arguments '("--no-alt-screen")))
+        (insert "› First\n• Old answer\n› Next\n• Latest answer\n  • List item\n"
+                (make-string 80 ?\n) "› unsent draft")
+        (goto-char (point-min))
+        (codex-sidebar-terminal-mode 1)
+        (should (eq (key-binding (kbd "C-c <up>")) #'codex-sidebar-last-reply))
+        (call-interactively (key-binding (kbd "C-c <up>")))
+        (should (looking-at-p "• Latest answer"))
+        (should (= (point) (window-start)))
+        (call-interactively (key-binding (kbd "C-c <down>")))
+        (should (eobp))
+        (erase-buffer)
+        (insert "› unsent draft")
+        (should-error (codex-sidebar-last-reply) :type 'user-error)
+        (should (equal (buffer-string) "› unsent draft"))))))
+
+(defun codex-sidebar-test--await-screen (pattern)
+  (let ((end (+ (float-time) 2)))
+    (while (and (< (float-time) end) (not (string-match-p pattern (buffer-string))))
+      (accept-process-output nil .03))
+    (should (string-match-p pattern (buffer-string)))))
+
+(ert-deftest codex-sidebar-reply-jump-recognizes-controls-only-on-their-own-rows ()
+  (with-temp-buffer
+    (insert "• The footer says esc latest\n  Look for ↓ Back to bottom\n› draft")
+    (should-not (codex-sidebar--away-from-bottom-p))
+    (dolist (label '("↓" "↓ Bottom" "New activity · ↓ Back to bottom · esc"
+                     "enter/esc latest · ? shortcuts"))
+      (erase-buffer)
+      (insert "   " label "   \n")
+      (should (codex-sidebar--away-from-bottom-p)))))
+
+(ert-deftest codex-sidebar-reply-jump-stops-on-the-next-command ()
+  (skip-unless (and (locate-library "ghostel-module") (require 'ghostel nil t)))
+  (codex-sidebar-test--isolated
+    (let* ((codex-sidebar-executable (expand-file-name "test-cli" directory))
+           (codex-sidebar-terminal-backend 'ghostel)
+           (codex-sidebar-project-open-hook nil)
+           (data (expand-file-name "input" directory))
+           buffer)
+      (with-temp-file codex-sidebar-executable
+        (insert "#!/bin/sh\nstty raw -echo\n"
+                "printf '\\033[?1049h  end of a long reply'\n"
+                "dd bs=1 count=4 2>/dev/null > input\n"
+                "sleep .1\nprintf '\\033[H  middle of a long reply'\n"
+                "exec cat >> input\n"))
+      (set-file-modes codex-sidebar-executable #o700)
+      (save-window-excursion
+        (unwind-protect
+            (progn
+              (codex-sidebar--open-thread (codex-sidebar-test--thread "cancel" directory))
+              (setq buffer (current-buffer))
+              (codex-sidebar-test--await-screen "end of a long reply")
+              (codex-sidebar-last-reply)
+              (execute-kbd-macro "a")
+              (codex-sidebar-test--await-screen "middle of a long reply")
+              (accept-process-output nil .15)
+              (codex-sidebar-test--await-input data "\e[5~a"))
+          (when (buffer-live-p buffer)
+            (when-let* ((process (get-buffer-process buffer)))
+              (set-process-query-on-exit-flag process nil))
+            (kill-buffer buffer)))))))
+
+(ert-deftest codex-sidebar-latest-reply-pages-the-live-terminal-and-preserves-the-draft ()
+  (skip-unless (and (locate-library "ghostel-module") (require 'ghostel nil t)))
+  (codex-sidebar-test--isolated
+    (let* ((codex-sidebar-executable (expand-file-name "test-cli" directory))
+           (codex-sidebar-terminal-backend 'ghostel)
+           (codex-sidebar-project-open-hook nil)
+           (data (expand-file-name "input" directory))
+           buffer)
+      ;; Start on an old answer.  The new answer spans two screens, with a
+      ;; Markdown bullet on the last page and the real marker on the first.
+      (with-temp-file codex-sidebar-executable
+        (insert "#!/bin/sh\nstty raw -echo\n"
+                "printf '\\033[?1049h\\033[?1000h\\033[?1006h'\n"
+                "screen() { printf '\\033[2J\\033[H%b\\r\\n› unsent draft' \"$1\"; }\n"
+                "read_keys() { dd bs=1 count=\"$1\" 2>/dev/null >> input; }\n"
+                "screen '› Old\\r\\n• Older reply\\r\\n ↓ Back to bottom · esc'\n"
+                "read_keys 6\n"
+                "screen '› New\\r\\n  • List item\\r\\n  Last line'\n"
+                "read_keys 4\n"
+                "screen '› New\\r\\n• Earlier progress\\r\\n\\r\\n• Start here\\r\\n ↓ Back to bottom · esc'\n"
+                "read_keys 20\n"
+                "screen '› New\\r\\n• Start here\\r\\n  More text\\r\\n ↓ Back to bottom · esc'\n"
+                "exec cat >> input\n"))
+      (set-file-modes codex-sidebar-executable #o700)
+      (save-window-excursion
+        (unwind-protect
+            (progn
+              (codex-sidebar--open-thread (codex-sidebar-test--thread "reply" directory))
+              (setq buffer (current-buffer))
+              (codex-sidebar-test--await-input data "")
+              (codex-sidebar-test--await-screen "Older reply")
+              (should (eq (key-binding (kbd "M-<up>")) #'codex-sidebar-last-reply))
+              (call-interactively (key-binding (kbd "M-<up>")))
+              (let ((jump "\e[1;5F\e[5~\e[<65;2;2M\e[<65;2;2M"))
+                (codex-sidebar-test--await-input data jump)
+                (codex-sidebar-test--await-screen "More text")
+                (should (string-match-p "^• Start here" (buffer-string)))
+                (should (string-match-p "› unsent draft" (buffer-string)))
+                (call-interactively (key-binding (kbd "M-<down>")))
+                (codex-sidebar-test--await-input data (concat jump "\e[1;5F"))))
+          (when (buffer-live-p buffer)
+            (when-let* ((process (get-buffer-process buffer)))
+              (set-process-query-on-exit-flag process nil))
+            (kill-buffer buffer)))))))
+
 (ert-deftest codex-sidebar-chat-keys-scroll-the-pty-and-keep-attachments-in-the-draft ()
   (skip-unless (and (locate-library "ghostel") (locate-library "ghostel-module")
                     (require 'evil nil t)))
@@ -1165,6 +1277,10 @@
               (should (eq (key-binding (kbd "g T")) #'codex-sidebar-previous-tab))
               (dolist (state '(normal insert))
                 (evil-change-state state)
+                (dolist (key '("M-<up>" "C-c <up>"))
+                  (should (eq (key-binding (kbd key)) #'codex-sidebar-last-reply)))
+                (dolist (key '("M-<down>" "C-c <down>"))
+                  (should (eq (key-binding (kbd key)) #'codex-sidebar-bottom)))
                 (should (eq (key-binding (kbd "M-[")) #'codex-sidebar-previous-tab))
                 (should (eq (key-binding (kbd "M-]")) #'codex-sidebar-next-tab))
                 (should (eq (key-binding (kbd "C-c <left>")) #'codex-sidebar-back))

@@ -122,6 +122,8 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 | `C-c 1` through `C-c 9` | Jump to a numbered thread |
 | `C-c ]` / `C-c [` | Next / previous thread, wrapping at the ends |
 | `gt` / `gT` in Evil normal state | Next / previous thread |
+| `M-↑` or `C-c ↑` | Jump to the start of the latest reply |
+| `M-↓` or `C-c ↓` | Return to the bottom and follow new output |
 | `C-y` / `C-e` in Evil normal or insert state | Scroll one line toward older / newer messages |
 | `C-u` / `C-d` in Evil normal or insert state | Scroll half a window toward older / newer messages |
 | `C-c C-v` | Paste an image or files copied in Finder |
@@ -130,6 +132,13 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 Direct `C-[` requires graphical Emacs with Evil's Escape decoding active
 (`evil-intercept-esc` set to `always` before Evil starts, as in Doom).
 Physical Escape keeps its existing behavior. Use `C-c [` on text terminals.
+
+On a Mac with Command mapped to Meta, press `⌘↑` to read from the start
+of the latest reply, then scroll with `C-d`, `C-e` or the mouse. Press
+`⌘↓` to follow new output again. The jump works in the open terminal,
+paging back to the latest left-margin `•` marker. Indented list bullets
+are skipped. Another command cancels the search. If the reply already fits,
+it stays visible without moving the transcript.
 
 The scroll keys send wheel events to the full-screen Codex CLI, which owns
 the transcript. They take precedence over the prompt's editing shortcuts

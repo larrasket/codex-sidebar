@@ -1628,16 +1628,98 @@ Default to the current tab.  Honor the terminal's normal kill queries."
       (process-send-string (get-buffer-process (current-buffer)) text)))
    (t (user-error "Unsupported Codex terminal"))))
 
+(defun codex-sidebar--scrollback-p ()
+  "Return non-nil when Emacs owns the terminal history."
+  (or (and (not (consp codex-sidebar-thread-id))
+           (member "--no-alt-screen" codex-sidebar-cli-arguments))
+      (and (derived-mode-p 'ghostel-mode) (not (ghostel-alt-screen-p)))))
+
 (defun codex-sidebar--scroll (lines)
   "Move toward newer messages by LINES, or older ones if negative."
-  (if (or (member "--no-alt-screen" codex-sidebar-cli-arguments)
-          (and (derived-mode-p 'ghostel-mode) (not (ghostel-alt-screen-p))))
+  (if (codex-sidebar--scrollback-p)
       (scroll-up lines)
     ;; The full-screen TUI owns history.  Send SGR wheel events near the
     ;; top of the transcript, away from the editable composer.
     (let ((event (if (< lines 0) "\e[<64;2;2M" "\e[<65;2;2M")))
       (codex-sidebar--terminal-input
        (apply #'concat (make-list (min 1000 (abs lines)) event))))))
+
+(defvar-local codex-sidebar--reply-timer nil)
+
+(defun codex-sidebar--cancel-reply-jump ()
+  (when (timerp codex-sidebar--reply-timer)
+    (cancel-timer codex-sidebar--reply-timer))
+  (setq codex-sidebar--reply-timer nil)
+  (remove-hook 'pre-command-hook #'codex-sidebar--cancel-reply-jump t))
+
+(defun codex-sidebar--reply-start ()
+  "Find the newest Codex reply marker.  List bullets are indented."
+  (save-excursion
+    (goto-char (point-max))
+    (re-search-backward "^•\\(?:[ \t]\\|$\\)" nil t)))
+
+(defun codex-sidebar--away-from-bottom-p ()
+  "Whether the full-screen Codex transcript is paused on earlier text."
+  (save-excursion
+    (goto-char (point-min))
+    (re-search-forward
+     (rx line-start (* blank)
+         (or (seq (optional "New" (optional " activity") " · ")
+                  "↓" (optional " " (or "Back to bottom" "Bottom") (optional " · esc")))
+             (seq (optional "enter/") "esc latest" (optional " · " (* nonl))))
+         (* blank) line-end)
+     nil t)))
+
+(defun codex-sidebar-bottom ()
+  "Return to the latest output and follow the conversation."
+  (interactive)
+  (codex-sidebar--cancel-reply-jump)
+  (if (codex-sidebar--scrollback-p)
+      (goto-char (point-max))
+    (codex-sidebar--terminal-input "\e[1;5F"))) ; Ctrl-End
+
+(defun codex-sidebar--seek-reply (buffer window page before deadline)
+  "Inspect BUFFER in WINDOW after Codex has painted a new PAGE.
+PAGE zero waits for Ctrl-End.  Subsequent pages overlap by one row.
+Never block Emacs while waiting for a terminal redraw or an SSH round trip."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (codex-sidebar--cancel-reply-jump)
+      (when (and (eq window (selected-window)) (eq buffer (window-buffer window))
+                 (eq buffer (codex-sidebar--live-buffer codex-sidebar-thread-id)))
+        (let* ((screen (buffer-substring-no-properties (point-min) (point-max)))
+               (waiting (if (zerop page) (codex-sidebar--away-from-bottom-p)
+                          (equal before screen)))
+               (start (unless waiting (codex-sidebar--reply-start))))
+          (cond
+           (start
+            ;; Allow one row for the sticky prompt.  If the whole reply
+            ;; already fits at the bottom, leave the terminal following it.
+            (when (> page 0)
+              (let ((rows (- (line-number-at-pos start) 2)))
+                (when (> rows 0) (codex-sidebar--scroll rows)))))
+           ((or (>= page 128) (and waiting (>= (float-time) deadline)))
+            (codex-sidebar-bottom)
+            (message "No reply start found in the Codex transcript"))
+           (t
+            (unless waiting
+              (codex-sidebar--terminal-input "\e[5~") ; Page Up
+              (setq page (1+ page) before screen deadline (+ (float-time) 1.5)))
+            (add-hook 'pre-command-hook #'codex-sidebar--cancel-reply-jump nil t)
+            (setq codex-sidebar--reply-timer
+                  (run-at-time .035 nil #'codex-sidebar--seek-reply
+                               buffer window page before deadline)))))))))
+
+(defun codex-sidebar-last-reply ()
+  "Show the beginning of the latest Codex reply in the current terminal."
+  (interactive)
+  (codex-sidebar--cancel-reply-jump)
+  (if (codex-sidebar--scrollback-p)
+      (let ((start (or (codex-sidebar--reply-start) (user-error "No reply in scrollback"))))
+        (goto-char start)
+        (set-window-start nil start))
+    (when (codex-sidebar--away-from-bottom-p) (codex-sidebar-bottom))
+    (codex-sidebar--seek-reply (current-buffer) (selected-window) 0 nil (+ (float-time) 1.5))))
 
 (defun codex-sidebar-scroll-line-up (count)
   "Scroll toward older messages by COUNT lines."
@@ -1748,6 +1830,10 @@ Leave the prompt in the composer for review."
     (define-key map (kbd "C-c <tab>") #'codex-sidebar-send-tab)
     (dotimes (n 9)
       (define-key map (kbd (format "C-c %d" (1+ n))) #'codex-sidebar-select-tab))
+    (define-key map (kbd "M-<up>") #'codex-sidebar-last-reply)
+    (define-key map (kbd "M-<down>") #'codex-sidebar-bottom)
+    (define-key map (kbd "C-c <up>") #'codex-sidebar-last-reply)
+    (define-key map (kbd "C-c <down>") #'codex-sidebar-bottom)
     (define-key map (kbd "C-c <left>") #'codex-sidebar-back)
     (define-key map (kbd "C-c <right>") #'codex-sidebar-forward)
     (define-key map (kbd "C-c !") #'codex-sidebar-last-notification)
@@ -1796,6 +1882,10 @@ Keep Meta keys and terminal-frame escape sequences intact."
   ;; Named minor-mode bindings precede terminal passthrough maps regardless
   ;; of whether evil-ghostel was autoloaded before or after the sidebar.
   (evil-define-minor-mode-key '(normal insert) 'codex-sidebar-terminal-mode
+    (kbd "M-<up>") #'codex-sidebar-last-reply
+    (kbd "M-<down>") #'codex-sidebar-bottom
+    (kbd "C-c <up>") #'codex-sidebar-last-reply
+    (kbd "C-c <down>") #'codex-sidebar-bottom
     (kbd "C-c <left>") #'codex-sidebar-back
     (kbd "C-c <right>") #'codex-sidebar-forward
     (kbd "C-c !") #'codex-sidebar-last-notification
@@ -2120,6 +2210,7 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (princ "Thread navigation\n\n")
     (princ "Shift-Tab   Switch between the sidebar and the originating panel\n")
     (princ "M-[ / M-]   Previous / next tab (also C-[ / C-])\n")
+    (princ "M-↑ / M-↓   Start of latest reply / bottom (also C-c ↑ / ↓)\n")
     (princ "C-c ← / →   Back / forward through visited thread tabs\n")
     (princ "! / C-c !   Last notification from sidebar / terminal\n")
     (princ "C-c w or ×  Close a terminal tab, keeping the saved thread\n")
