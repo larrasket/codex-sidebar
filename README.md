@@ -18,6 +18,8 @@ scraping, or API key is needed beyond normal Codex CLI login.
   `ghostel-exec` (tested with 0.69.0) and its native module. The sidebar
   loads the selected backend only when it needs to start a terminal.
 - Codex CLI on Emacs's `exec-path`, signed in using your normal setup.
+- Optional `markdown-mode` for the read-only GitHub Flavored Markdown
+  message viewer. Without it, the same controls work in plain text.
 - The app-server methods `thread/list`, `thread/loaded/list`, `thread/name/set`, and
   `thread/archive`. Undo uses `thread/unarchive`. Pinning requires
   `threadSection/list`, `threadSection/create` and `thread/section/move`.
@@ -126,7 +128,7 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 | `gt` / `gT` in Evil normal state | Next / previous thread |
 | `M-↑` / `M-↓` | Previous / next message |
 | `C-c r` or Evil normal `gr` | Move the cursor into the highlighted message or latest visible reply |
-| `Esc` after a message jump | Read the highlighted message with Evil |
+| `Esc` after a message jump | Open the highlighted prompt, reply or progress message in the reader |
 | `v` / `V` in Evil normal state | Select characters / lines in the response |
 | `j` / `k` in Evil normal state | Scroll down / up by line, including counts such as `5k` |
 | `C-b` / `C-f` in Evil normal state | Page up / down |
@@ -170,20 +172,23 @@ use `yiw` to copy a word. Press `v` to select characters or `V` to select
 lines, extend the selection, then press `y`. For example, `V j y` copies two
 lines. The yank omits the terminal colors and two-column message margin.
 
-In the full-screen CLI, selection starts immediately on the displayed text.
-The sidebar looks up the matching message on the thread's own server and
-opens its saved Markdown in a temporary, read-only **Response** buffer.
-You can start selecting while the message loads. Use `C-d` / `C-u` for half
-pages and `C-f` / `C-b` for full pages, including in visual state. Use
-`gg V G y` to copy the entire response. Press `i` to return to your draft
-or `q` to resume live scrolling. Both release the temporary buffer.
+From the reader, `⌘↑` and `⌘↓` highlight the adjacent message back in
+the terminal. Press `Esc` to open that message. If you press the arrows
+several times quickly, the reader waits for the last jump to finish.
+Press `i` to return to your draft or `q` to return to the selected row.
 
-The reader takes a snapshot so ongoing work cannot move the selection.
-It checks up to 96 recent turns via `thread/turns/list` and can also read
-progress messages from the current turn via `thread/items/list`. If the
-server is disconnected, the text has not yet been saved, or the visible
-line cannot be matched, terminal copy mode stays available on the current
-screen. With native scrollback, Evil uses the existing Emacs history.
+The reader opens immediately with the visible rows from that message.
+It fills in the saved Markdown in the same buffer, preserving your
+selection. Headings, links, emphasis and fenced code are styled for
+reading. Yanking keeps the underlying Markdown. Use `C-d` / `C-u` for
+half pages and `C-f` / `C-b` for full pages, including in visual state.
+`gg V G y` copies the entire message in the reader.
+
+The reader pages through `thread/turns/list` on the thread's own server.
+It also checks `thread/items/list` for intermediate messages in the
+matching turn, including completed turns. If the server is offline or
+the text cannot be matched to saved history, the reader keeps the visible
+excerpt. The buffer is temporary and does not follow streaming updates.
 
 ### Attachments
 

@@ -1735,6 +1735,128 @@
    (list (codex-sidebar-test--object
           "items" (list (codex-sidebar-test--object "type" "agentMessage" "text" text))))))
 
+(ert-deftest codex-sidebar-reader-opens-every-highlight-even-without-history ()
+  (codex-sidebar-test--with-replies
+    ;; The second jump starts in normal state, from the first reader.
+    (dolist (step '(("M-<up> <escape>" . "Latest answer\n  indented")
+                    ("M-<up> <escape>" . "Again")
+                    ("q M-<up> <escape>" . "First answer\nsecond line")
+                    ("M-<down> <escape>" . "Again")
+                    ("M-<down> <escape>" . "Latest answer\n  indented")))
+      (execute-kbd-macro (kbd (car step)))
+      (should-not (eq (window-buffer) buffer))
+      (should (eq codex-sidebar--reader-source buffer))
+      (should (equal (buffer-substring-no-properties (point-min) (point-max)) (cdr step)))
+      (should buffer-read-only)
+      (should (evil-normal-state-p)))
+    (execute-kbd-macro (kbd "i j k"))
+    (should (eq (window-buffer) buffer))
+    (codex-sidebar-test--await-input data "jk")))
+
+(ert-deftest codex-sidebar-reader-escape-waits-for-the-last-queued-jump ()
+  (codex-sidebar-test--with-replies
+    ;; The screen still contains the latest response when Escape arrives.
+    (execute-kbd-macro (kbd "M-<up> M-<up> M-<up> M-<up> M-<up> <escape>"))
+    (with-current-buffer buffer
+      (ghostel-write-output
+       (encode-coding-string
+        "\e[2J\e[H› Pinned\r\n• Older answer\r\n› Question\r\n• First answer\r\n› unsent draft"
+        'utf-8) t))
+    (let ((deadline (+ (float-time) 2)))
+      (while (and (eq (window-buffer) buffer) (< (float-time) deadline))
+        (accept-process-output nil .03)))
+    (should-not (eq (window-buffer) buffer))
+    (with-current-buffer (window-buffer)
+      (should (equal (buffer-substring-no-properties (point-min) (point-max)) "Older answer")))
+    (execute-kbd-macro "i")
+    (should (eq (window-buffer) buffer))))
+
+(ert-deftest codex-sidebar-reader-displays-markdown-and-yanks-the-source ()
+  (skip-unless (require 'markdown-mode nil t))
+  (codex-sidebar-test--with-replies
+    (let ((codex-sidebar--ready t) deliver
+          (answer "# Latest answer\n\n**Strong** and [note](https://example.org)\n\n```elisp\n(+ 1 2)\n```"))
+      (setq codex-sidebar--process (make-pipe-process :name "codex-markdown" :noquery t))
+      (cl-letf (((symbol-function 'codex-sidebar--request-for)
+                 (lambda (_profile _method _params success &optional _failure)
+                   (setq deliver success))))
+        (execute-kbd-macro (kbd "M-<up> <escape>"))
+        (funcall deliver (codex-sidebar-test--response-page answer))
+        (with-current-buffer (window-buffer)
+          (should (derived-mode-p 'markdown-mode))
+          (should buffer-read-only)
+          (font-lock-ensure)
+          (should (get-text-property 4 'face))
+          (should markdown-hide-markup))
+        (execute-kbd-macro (kbd "g g V G y"))
+        (should (equal (car kill-ring) (concat answer "\n")))
+        (should-not (get-text-property 3 'face (car kill-ring)))
+        (execute-kbd-macro "i")
+        (should (eq (window-buffer) buffer))
+        (codex-sidebar-test--await-input data "")))))
+
+(ert-deftest codex-sidebar-reader-same-heading-uses-the-selected-prompt ()
+  (codex-sidebar-test--with-replies
+    (let* ((codex-sidebar--ready t) deliver
+           (turn (lambda (prompt answer)
+                   (codex-sidebar-test--object
+                    "items" (list (codex-sidebar-test--object
+                                   "type" "userMessage" "content"
+                                   (list (codex-sidebar-test--object "type" "text" "text" prompt)))
+                                  (codex-sidebar-test--object "type" "agentMessage" "text" answer)))))
+           (older "## First answer\n\n[Source](https://example.org)\n\nEarlier details")
+           (page (codex-sidebar-test--object
+                  "data" (list (funcall turn "Again" "## First answer\n\nNew details")
+                               (funcall turn "Question" older)))))
+      (setq codex-sidebar--process (make-pipe-process :name "codex-test-headings" :noquery t))
+      (cl-letf (((symbol-function 'codex-sidebar--request-for)
+                 (lambda (_profile _method _params success &optional _failure)
+                   (setq deliver success))))
+        (execute-kbd-macro (kbd "M-<up> M-<up> M-<up> <escape>"))
+        (funcall deliver page)
+        (should (equal (buffer-substring-no-properties (point-min) (point-max)) older))
+        (execute-kbd-macro (kbd "M-<down> <escape>"))
+        (funcall deliver page)
+        (should (equal (buffer-substring-no-properties (point-min) (point-max)) "Again"))
+        (execute-kbd-macro "i")
+        (codex-sidebar-test--await-input data "")))))
+
+(ert-deftest codex-sidebar-reader-finds-intermediate-replies-in-older-completed-turns ()
+  (codex-sidebar-test--with-replies
+    (let ((codex-sidebar--ready t) requests
+          (answer "First answer\nsecond line\nA previously hidden line."))
+      (setq codex-sidebar--process (make-pipe-process :name "codex-past" :noquery t))
+      (cl-letf (((symbol-function 'codex-sidebar--request-for)
+                 (lambda (_profile method params success &optional _failure)
+                   (push (list method params success) requests))))
+        (execute-kbd-macro (kbd "M-<up> M-<up> M-<up> <escape>"))
+        (dotimes (i 9)
+          (funcall (nth 2 (car requests))
+                   (codex-sidebar-test--response-page "Other message" (format "page-%d" i))))
+        (should (equal "page-8" (alist-get 'cursor (cadar requests))))
+        (funcall (nth 2 (car requests))
+                 (codex-sidebar-test--object
+                  "data" (list (codex-sidebar-test--object
+                                "id" "old" "status" "completed"
+                                "items" (list (codex-sidebar-test--object
+                                               "type" "userMessage" "content"
+                                               (list (codex-sidebar-test--object
+                                                      "type" "text" "text" "Question"))))))))
+        (should (equal (caar requests) "thread/items/list"))
+        (should (equal (alist-get 'turnId (cadar requests)) "old"))
+        (funcall (nth 2 (car requests))
+                 (codex-sidebar-test--object "data" nil "nextCursor" "older"))
+        (should (equal "older" (alist-get 'cursor (cadar requests))))
+        (funcall (nth 2 (car requests))
+                 (codex-sidebar-test--object
+                  "data" (list (codex-sidebar-test--object
+                                "item" (codex-sidebar-test--object "type" "agentMessage"
+                                                                  "text" answer)))))
+        (execute-kbd-macro (kbd "g g V G y"))
+        (should (equal (car kill-ring) (concat answer "\n")))
+        (execute-kbd-macro "q")
+        (codex-sidebar-test--await-input data "")))))
+
 (ert-deftest codex-sidebar-evil-reads-across-screens-even-if-visual-started-before-the-read ()
   (codex-sidebar-test--with-replies
     (let* ((codex-sidebar--ready t)
