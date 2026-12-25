@@ -720,9 +720,66 @@ end run"
    "Codex · Ready for review" "Codex Sidebar · Notification preview"
    "Thread alerts are enabled in Emacs." (alist-get 'completed codex-sidebar-notification-sounds)))
 
+(defvar-local codex-sidebar--unseen-since nil
+  "Time of the first background completion since the last visit.")
+(defvar-local codex-sidebar--seen-revision nil
+  "Server read-state revision already visited in this tab.")
+
+(defun codex-sidebar--unread-time (thread)
+  "Return the oldest known unread time for THREAD, or nil if read."
+  (let* ((buffer (gethash (codex-sidebar--thread-key thread) codex-sidebar--terminals))
+         (state (gethash "readState" thread))
+         (position (codex-sidebar--get state "firstUnread"))
+         (revision (codex-sidebar--get state "revision"))
+         (local (and (buffer-live-p buffer)
+                     (buffer-local-value 'codex-sidebar--unseen-since buffer))))
+    (or local
+        (when (and position
+                   (not (and revision (buffer-live-p buffer)
+                             (equal revision (buffer-local-value 'codex-sidebar--seen-revision buffer)))))
+          ;; The list normally contains just a turn ID.  Prefer the turn's
+          ;; completion time when present, otherwise use thread recency.
+          (let* ((id (codex-sidebar--get position "turnId"))
+                 (turn (and id (cl-find id (gethash "turns" thread) :test #'equal
+                                        :key (lambda (item) (gethash "id" item))))))
+            (or (codex-sidebar--get turn "completedAt") (codex-sidebar--recency thread)))))))
+
+(defun codex-sidebar--mark-visited ()
+  "Acknowledge only the revision displayed in this tab, locally in Emacs."
+  (let* ((thread (cl-find codex-sidebar-thread-id
+                          (codex-sidebar--history (car-safe codex-sidebar-thread-id))
+                          :test #'equal :key #'codex-sidebar--thread-key))
+         (state (codex-sidebar--get thread "readState")))
+    (when (or codex-sidebar--unseen-since (codex-sidebar--get state "firstUnread"))
+      (setq codex-sidebar--unseen-since nil
+            codex-sidebar--seen-revision (codex-sidebar--get state "revision"))
+      (codex-sidebar--schedule-render))))
+
+(defun codex-sidebar-oldest-unread ()
+  "Open the oldest unread local or connected SSH thread, skipping this tab."
+  (interactive)
+  (let (oldest since)
+    (dolist (thread (codex-sidebar--all-threads))
+      (let ((time (codex-sidebar--unread-time thread))
+            (id (codex-sidebar--thread-key thread))
+            (profile (gethash :remote thread)))
+        (when (and time (not (equal id codex-sidebar-thread-id))
+                   (or (null since) (< time since))
+                   (or (codex-sidebar--live-buffer id)
+                       (if profile (codex-sidebar--ssh-ready-p profile)
+                         (when-let* ((root (codex-sidebar--thread-root thread)))
+                           (and (not (file-remote-p root)) (file-directory-p root))))))
+          (setq oldest thread since time))))
+    (if oldest
+        (let ((display-buffer-overriding-action
+               (when (bound-and-true-p codex-sidebar-terminal-mode)
+                 '((display-buffer-same-window)))))
+          (codex-sidebar--open-thread oldest))
+      (message "No other unread threads"))))
+
 (defun codex-sidebar--observe-activity ()
   "Track server transitions in live terminals, including polling updates."
-  (when codex-sidebar-notify-function
+  (unless (hash-table-empty-p codex-sidebar--terminals)
     (let ((states (make-hash-table :test #'equal)))
       (dolist (thread (codex-sidebar--all-threads))
         (when-let* ((id (codex-sidebar--thread-key thread))
@@ -735,7 +792,11 @@ end run"
             (when (and (eq after 'working) (memq before '(idle unread error)))
               (with-current-buffer buffer (setq codex-sidebar--turn-start (float-time))))
             (puthash id after states)
-            (when (and event before (not (eq before after)))
+            (when (and (eq event 'completed) (not (eq buffer (window-buffer (selected-window)))))
+              (with-current-buffer buffer
+                (unless codex-sidebar--unseen-since
+                  (setq codex-sidebar--unseen-since (float-time)))))
+            (when (and codex-sidebar-notify-function event before (not (eq before after)))
               (condition-case err
                   (funcall codex-sidebar-notify-function event buffer)
                 (error (message "Thread notification failed: %s" (error-message-string err))))))))
@@ -955,9 +1016,8 @@ FORCE bypasses the cache.  Never connect or send a thread ID for this read."
   "Refresh visible history and hosts with open terminals being monitored."
   (when (and (not (active-minibuffer-window)) (> codex-sidebar-refresh-interval 0))
     (let ((visible (and (get-buffer "*Codex*") (get-buffer-window "*Codex*" 'visible)))
-          (watched (when codex-sidebar-notify-function
-                     (mapcar (lambda (buf) (car-safe (buffer-local-value 'codex-sidebar-thread-id buf)))
-                             (codex-sidebar--chat-buffers)))))
+          (watched (mapcar (lambda (buf) (car-safe (buffer-local-value 'codex-sidebar-thread-id buf)))
+                           (codex-sidebar--chat-buffers))))
       (when (or visible watched (bound-and-true-p codex-sidebar-terminal-mode))
         (codex-sidebar--refresh-usage))
       (dolist (profile codex-sidebar-remotes)
@@ -1127,8 +1187,7 @@ Keep the current view on error."
                       ((member "waitingOnUserInput" flags) 'input)
                       (t 'working)))
       ("systemError" 'error)
-      (_ (if (codex-sidebar--get (gethash "readState" thread) "firstUnread")
-             'unread 'idle)))))
+      (_ (if (codex-sidebar--unread-time thread) 'unread 'idle)))))
 
 (defun codex-sidebar--priority (thread)
   (if (eq codex-sidebar--sort 'recent) 0
@@ -1672,6 +1731,9 @@ Keep the current view on error."
   (let* ((current (window-buffer window))
          (history (window-parameter window 'codex-sidebar-history))
          (previous (nth 1 history)))
+    (when (and (eq window (selected-window))
+               (buffer-local-value 'codex-sidebar--tab-order current))
+      (with-current-buffer current (codex-sidebar--mark-visited)))
     (when (and (buffer-local-value 'codex-sidebar--tab-order current)
                (not (eq current previous)))
       (let ((back (if history
@@ -1844,11 +1906,13 @@ Default to the current tab.  Honor the terminal's normal kill queries."
        (apply #'concat (make-list (min 1000 (abs lines)) event))))))
 
 (defvar-local codex-sidebar--reply-timer nil)
+(defvar-local codex-sidebar--message-queue nil
+  "Directions requested while the terminal is repainting a message jump.")
 
 (defun codex-sidebar--cancel-reply-jump ()
   (when (timerp codex-sidebar--reply-timer)
     (cancel-timer codex-sidebar--reply-timer))
-  (setq codex-sidebar--reply-timer nil)
+  (setq codex-sidebar--reply-timer nil codex-sidebar--message-queue nil)
   (remove-hook 'pre-command-hook #'codex-sidebar--cancel-reply-jump t))
 
 (defun codex-sidebar--reply-start ()
@@ -1869,6 +1933,13 @@ Default to the current tab.  Honor the terminal's normal kill queries."
          (* blank) line-end)
      nil t)))
 
+(defvar-local codex-sidebar--message-overlay nil)
+
+(defun codex-sidebar--clear-message ()
+  (when codex-sidebar--message-overlay
+    (delete-overlay codex-sidebar--message-overlay)
+    (setq codex-sidebar--message-overlay nil)))
+
 (define-minor-mode codex-sidebar--reply-scroll-mode
   "Temporarily scroll the current reply with j and k."
   :interactive nil
@@ -1877,11 +1948,16 @@ Default to the current tab.  Honor the terminal's normal kill queries."
                          "k" #'codex-sidebar-scroll-line-up)
   (if codex-sidebar--reply-scroll-mode
       (add-hook 'pre-command-hook #'codex-sidebar--check-reply-scroll nil t)
+    (codex-sidebar--clear-message)
     (remove-hook 'pre-command-hook #'codex-sidebar--check-reply-scroll t)))
 
 (defun codex-sidebar--check-reply-scroll ()
   "Restore ordinary input on the first command unrelated to scrolling."
-  (unless (or (memq this-command '(codex-sidebar-scroll-line-down codex-sidebar-scroll-line-up
+  (unless (memq this-command '(codex-sidebar-previous-message codex-sidebar-next-message))
+    (codex-sidebar--cancel-reply-jump)
+    (codex-sidebar--clear-message))
+  (unless (or (memq this-command '(codex-sidebar-previous-message codex-sidebar-next-message
+                                   codex-sidebar-scroll-line-down codex-sidebar-scroll-line-up
                                    codex-sidebar-scroll-down codex-sidebar-scroll-up
                                    digit-argument universal-argument evil-digit-argument))
               (memq (event-basic-type last-command-event) '(wheel-up wheel-down mouse-4 mouse-5)))
@@ -1895,6 +1971,143 @@ Default to the current tab.  Honor the terminal's normal kill queries."
   (if (codex-sidebar--scrollback-p)
       (goto-char (point-max))
     (codex-sidebar--terminal-input "\e[1;5F"))) ; Ctrl-End
+
+(defun codex-sidebar--message-rows (scrollback)
+  "Return (POSITION . TEXT) for visible message starts in transcript order.
+Ignore indented bullets, the composer, and the repeated prompt pinned to
+the first row of a full-screen terminal.  SCROLLBACK has no pinned row."
+  (save-excursion
+    (goto-char (point-min))
+    (let (rows)
+      (while (re-search-forward "^[•›]\\(?:[ \t]\\|$\\)" nil t)
+        (let ((start (line-beginning-position)))
+          (unless (and (not scrollback) (= start (point-min)) (eq (char-after start) ?›))
+            (push (cons start (unless scrollback
+                                (string-trim-right
+                                 (buffer-substring-no-properties start (line-end-position)))))
+                  rows))))
+      (when (and rows (eq (char-after (caar rows)) ?›)) (pop rows))
+      (nreverse rows))))
+
+(defun codex-sidebar--highlight-message (position)
+  "Mark the message at POSITION without moving the terminal's input cursor."
+  (codex-sidebar--clear-message)
+  (save-excursion
+    (goto-char position)
+    (setq codex-sidebar--message-overlay (make-overlay position (line-end-position)))
+    (overlay-put codex-sidebar--message-overlay 'evaporate t)
+    (overlay-put codex-sidebar--message-overlay 'face 'highlight)))
+
+(defun codex-sidebar--after-scroll (lines callback)
+  "Scroll LINES, calling CALLBACK after a redraw in this terminal.
+Ignore a late SSH redraw after another command or a change of window."
+  (let ((buffer (current-buffer)) (window (selected-window))
+        (before (buffer-substring-no-properties (point-min) (point-max)))
+        (deadline (+ (float-time) 1.5)))
+    (codex-sidebar--scroll lines)
+    (cl-labels ((check ()
+                  (when (buffer-live-p buffer)
+                    (with-current-buffer buffer
+                      (setq codex-sidebar--reply-timer nil)
+                      (cond
+                       ((not (and (eq window (selected-window)) (eq buffer (window-buffer window))
+                                  (eq buffer (codex-sidebar--live-buffer codex-sidebar-thread-id))))
+                        (codex-sidebar--cancel-reply-jump))
+                       ((not (equal before (buffer-substring-no-properties (point-min) (point-max))))
+                        (funcall callback)
+                        ;; Process key repeats only after the preceding jump has landed.
+                        (while (and codex-sidebar--message-queue (not codex-sidebar--reply-timer))
+                          (codex-sidebar--move-message (pop codex-sidebar--message-queue))))
+                       ((< (float-time) deadline) (wait-for-paint))
+                       (t (codex-sidebar--cancel-reply-jump) (message "No further messages"))))))
+                (wait-for-paint ()
+                  (setq codex-sidebar--reply-timer (run-at-time .035 nil #'check))))
+      (wait-for-paint))))
+
+(defun codex-sidebar--show-message (row)
+  "Highlight ROW, bringing it near the top if the terminal can scroll."
+  (let ((lines (- (line-number-at-pos (car row)) 3)))
+    (if (or (<= lines 0) (not (codex-sidebar--away-from-bottom-p)))
+        (codex-sidebar--highlight-message (car row))
+      ;; Keep space for the sticky prompt.  The last page can clamp the
+      ;; scroll, so find the chosen row again instead of assuming row three.
+      (codex-sidebar--after-scroll
+       lines (lambda ()
+               (when-let* ((match (cl-find (cdr row) (codex-sidebar--message-rows nil)
+                                           :key #'cdr :test #'equal)))
+                 (codex-sidebar--highlight-message (car match))))))))
+
+(defun codex-sidebar--message-page (forward previous pages)
+  "Look for the first new message FORWARD or backward past PREVIOUS.
+Both lists run in travel order.  Adjacent pages deliberately overlap."
+  (let* ((rows (codex-sidebar--message-rows nil))
+         (ordered (if forward rows (nreverse rows)))
+         (labels (mapcar #'cdr ordered)))
+    (while (and previous (not (equal previous (seq-take labels (length previous)))))
+      (setq previous (cdr previous)))
+    (if-let* ((target (nth (length previous) ordered)))
+        (codex-sidebar--show-message target)
+      ;; At the very start a partial page can contain only old rows.
+      ;; Retain the first selection if the next scroll cannot move.
+      (when (and (not forward) ordered)
+        (codex-sidebar--highlight-message (car (car (last ordered)))))
+      (codex-sidebar--page-messages forward ordered pages))))
+
+(defun codex-sidebar--page-messages (forward ordered pages)
+  "Go one page beyond ORDERED in direction FORWARD, bounded by PAGES."
+  (cond
+   ((and forward (not (codex-sidebar--away-from-bottom-p))) (codex-sidebar-bottom))
+   ((zerop pages) (message "No further message found"))
+   (t
+    ;; Leave overlap for the sticky prompt and the back-to-bottom row.
+    ;; A multiline draft can substantially reduce the visible transcript.
+    (let ((step (save-excursion
+                  (goto-char (point-max))
+                  (max 1 (- (if (re-search-backward "^›" nil t) (line-number-at-pos)
+                              (window-body-height)) 6)))))
+      (codex-sidebar--after-scroll
+       (if forward step (- step))
+       (lambda () (codex-sidebar--message-page forward (mapcar #'cdr ordered) (1- pages))))))))
+
+(defun codex-sidebar--move-message (forward)
+  "Move one message FORWARD, or back one message if nil."
+  (if codex-sidebar--reply-timer
+      (setq codex-sidebar--message-queue (nconc codex-sidebar--message-queue (list forward)))
+    (codex-sidebar--step-message forward)))
+
+(defun codex-sidebar--step-message (forward)
+  "Find an adjacent message in direction FORWARD in a settled viewport."
+  (let* ((scrollback (codex-sidebar--scrollback-p))
+         (rows (codex-sidebar--message-rows scrollback))
+         (ordered (if forward rows (nreverse rows)))
+         (selected (and codex-sidebar--message-overlay (overlay-start codex-sidebar--message-overlay)))
+         (from (cond (selected selected)
+                     (scrollback (point))
+                     ((codex-sidebar--away-from-bottom-p)
+                      (save-excursion (goto-char (point-min)) (forward-line 1) (point)))
+                     (t (point-max))))
+         (target (seq-find (lambda (row) (if forward (> (car row) from) (< (car row) from)))
+                           ordered)))
+    (codex-sidebar--reply-scroll-mode 1)
+    (cond
+     ((and target scrollback)
+      (goto-char (car target))
+      (set-window-start nil (point))
+      (codex-sidebar--highlight-message (point)))
+     (target (codex-sidebar--show-message target))
+     ((not scrollback) (codex-sidebar--page-messages forward ordered 128))
+     (forward (codex-sidebar-bottom))
+     (t (message "Already at the first message")))))
+
+(defun codex-sidebar-previous-message ()
+  "Move to the previous prompt or reply, starting at the latest message."
+  (interactive)
+  (codex-sidebar--move-message nil))
+
+(defun codex-sidebar-next-message ()
+  "Move to the next prompt or reply, returning to input after the last."
+  (interactive)
+  (codex-sidebar--move-message t))
 
 (defun codex-sidebar--seek-reply (buffer window page before deadline)
   "Inspect BUFFER in WINDOW after Codex has painted a new PAGE.
@@ -2049,8 +2262,9 @@ Leave the prompt in the composer for review."
     (define-key map (kbd "C-c <tab>") #'codex-sidebar-send-tab)
     (dotimes (n 9)
       (define-key map (kbd (format "C-c %d" (1+ n))) #'codex-sidebar-select-tab))
-    (define-key map (kbd "M-<up>") #'codex-sidebar-last-reply)
-    (define-key map (kbd "M-<down>") #'codex-sidebar-bottom)
+    (define-key map (kbd "M-<up>") #'codex-sidebar-previous-message)
+    (define-key map (kbd "M-<down>") #'codex-sidebar-next-message)
+    (define-key map (kbd "C-<tab>") #'codex-sidebar-oldest-unread)
     (define-key map (kbd "C-c <up>") #'codex-sidebar-last-reply)
     (define-key map (kbd "C-c <down>") #'codex-sidebar-bottom)
     (define-key map (kbd "C-c <left>") #'codex-sidebar-back)
@@ -2072,7 +2286,10 @@ Leave the prompt in the composer for review."
   :lighter nil
   (codex-sidebar--terminal-usage codex-sidebar-terminal-mode)
   (if codex-sidebar-terminal-mode
-      (add-hook 'window-buffer-change-functions #'codex-sidebar--remember-tab nil t)
+      (progn
+        (add-hook 'window-buffer-change-functions #'codex-sidebar--remember-tab nil t)
+        (add-hook 'window-selection-change-functions #'codex-sidebar--remember-tab nil t))
+    (remove-hook 'window-selection-change-functions #'codex-sidebar--remember-tab t)
     (codex-sidebar--cancel-reply-jump)
     (codex-sidebar--reply-scroll-mode -1)
     (remove-hook 'window-buffer-change-functions #'codex-sidebar--remember-tab t))
@@ -2104,8 +2321,9 @@ Keep Meta keys and terminal-frame escape sequences intact."
   ;; Named minor-mode bindings precede terminal passthrough maps regardless
   ;; of whether evil-ghostel was autoloaded before or after the sidebar.
   (evil-define-minor-mode-key '(normal insert) 'codex-sidebar-terminal-mode
-    (kbd "M-<up>") #'codex-sidebar-last-reply
-    (kbd "M-<down>") #'codex-sidebar-bottom
+    (kbd "M-<up>") #'codex-sidebar-previous-message
+    (kbd "M-<down>") #'codex-sidebar-next-message
+    (kbd "C-<tab>") #'codex-sidebar-oldest-unread
     (kbd "C-c <up>") #'codex-sidebar-last-reply
     (kbd "C-c <down>") #'codex-sidebar-bottom
     (kbd "C-c <left>") #'codex-sidebar-back
@@ -2227,9 +2445,8 @@ counts as a repository, and Projectile's ignored projects are respected."
           (puthash codex-sidebar-thread-id buffer codex-sidebar--terminals)
           (setq started t)
           (codex-sidebar-terminal-mode 1)
-          (when codex-sidebar-notify-function
-            (codex-sidebar--observe-activity)
-            (codex-sidebar--start-poll))
+          (codex-sidebar--observe-activity)
+          (codex-sidebar--start-poll)
           (run-hooks 'codex-sidebar-terminal-hook))
       (unless started
         (when (buffer-live-p buffer) (kill-buffer buffer))
@@ -2435,7 +2652,9 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (princ "Thread navigation\n\n")
     (princ "Shift-Tab   Switch between the sidebar and the originating panel\n")
     (princ "M-[ / M-]   Previous / next tab (also C-[ / C-])\n")
-    (princ "M-↑ / M-↓   Start of latest reply / bottom (also C-c ↑ / ↓)\n")
+    (princ "M-↑ / M-↓   Previous / next message, then scroll with j and k\n")
+    (princ "C-c ↑ / ↓   Start of latest reply / bottom\n")
+    (princ "Ctrl+Tab    Open oldest unread thread\n")
     (princ "C-c ← / →   Back / forward through visited thread tabs\n")
     (princ "! / C-c !   Last notification from sidebar / terminal\n")
     (princ "C-c w or ×  Close a terminal tab, keeping the saved thread\n")
@@ -2463,6 +2682,7 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (define-key map (kbd "<tab>") #'codex-sidebar-toggle-project)
     (define-key map (kbd "g") #'codex-sidebar-refresh)
     (define-key map (kbd "!") #'codex-sidebar-last-notification)
+    (define-key map (kbd "C-<tab>") #'codex-sidebar-oldest-unread)
     (define-key map (kbd "x") #'codex-sidebar-disconnect)
     (define-key map (kbd "p") #'codex-sidebar-toggle-pin)
     (define-key map (kbd "P") #'codex-sidebar-select-project)
@@ -2502,6 +2722,7 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     "n" #'codex-sidebar-compose
     "s" #'codex-sidebar-toggle-sort
     "!" #'codex-sidebar-last-notification
+    (kbd "C-<tab>") #'codex-sidebar-oldest-unread
     "x" #'codex-sidebar-disconnect
     "p" #'codex-sidebar-toggle-pin
     "P" #'codex-sidebar-select-project

@@ -119,12 +119,13 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 | `C-c ←` / `C-c →` or click ← / → | Back / forward through visited tabs |
 | `C-c w` or click × | Close a terminal tab |
 | `C-c !` | Go to the most recent notifying tab |
+| `Ctrl+Tab` | Open the oldest unread thread |
 | `C-c 1` through `C-c 9` | Jump to a numbered thread |
 | `C-c ]` / `C-c [` | Next / previous thread, wrapping at the ends |
 | `gt` / `gT` in Evil normal state | Next / previous thread |
-| `M-↑` or `C-c ↑` | Jump to the start of the latest reply |
-| `j` / `k` after a reply jump | Scroll one line toward newer / older messages |
-| `M-↓` or `C-c ↓` | Return to the bottom and follow new output |
+| `M-↑` / `M-↓` | Previous / next message |
+| `j` / `k` after a jump | Scroll one line toward newer / older messages |
+| `C-c ↑` / `C-c ↓` | Jump straight to the latest reply / bottom |
 | `C-y` / `C-e` in Evil normal or insert state | Scroll one line toward older / newer messages |
 | `C-u` / `C-d` in Evil normal or insert state | Scroll half a window toward older / newer messages |
 | `C-c C-v` | Paste an image or files copied in Finder |
@@ -134,17 +135,17 @@ Direct `C-[` requires graphical Emacs with Evil's Escape decoding active
 (`evil-intercept-esc` set to `always` before Evil starts, as in Doom).
 Physical Escape keeps its existing behavior. Use `C-c [` on text terminals.
 
-On a Mac with Command mapped to Meta, press `⌘↑` to read from the start
-of the latest reply. Use `j` to scroll down and `k` to scroll up in either
-Evil normal or insert state. You can mix these with the mouse wheel and
-the Ctrl scroll keys. Press `⌘↓` to follow new output and restore ordinary
-key bindings. Any other non-scrolling command also restores them and
-runs as usual. These temporary keys apply only to the current thread.
+On a Mac with Command mapped to Meta, press `⌘↑` repeatedly to move
+back through replies and prompts. Press `⌘↓` to move forward. One more
+`⌘↓` after the last message returns to the live prompt. The first line
+of the selected message is highlighted even when several messages fit on
+the same screen. The jump follows the CLI's left-margin `›` and `•`
+markers, skipping the pinned prompt, indented list bullets and the draft.
 
-The jump works in the open terminal,
-paging back to the latest left-margin `•` marker. Indented list bullets
-are skipped. Another command cancels the search. If the reply already fits,
-it stays visible without moving the transcript.
+After jumping, use `j` to scroll down and `k` to scroll up in Evil normal
+or insert state. You can mix these with the mouse wheel and Ctrl scroll
+keys. A non-scrolling command cancels any pending jumps, restores normal
+bindings and runs as usual. Press `C-c ↓` to return directly to input.
 
 The scroll keys send wheel events to the full-screen Codex CLI, which owns
 the transcript. They take precedence over the prompt's editing shortcuts
@@ -200,7 +201,7 @@ in your SSH configuration. Store personal settings outside shared dotfiles.
   forwarding and port forwarding. It does not transfer clipboard images,
   local attachments, local CLI options or Codex credentials.
 - See `*Codex SSH NAME log*` for diagnostics. An idle, folded host needs no
-  periodic history checks unless notifications are monitoring an open tab.
+  periodic history checks unless it has an open tab.
 
 ## Sidebar keys
 
@@ -212,6 +213,7 @@ the sidebar and leave your leader keys available.
 | Enter / click | Open a thread, toggle a group or activate the selected action |
 | TAB | Fold or expand a section or project |
 | Shift-Tab | Return to the originating panel without closing the sidebar |
+| Ctrl+Tab | Open the oldest unread thread, including folded groups |
 | n | Start in the highlighted project, or choose one from elsewhere |
 | P | Choose a project or open a local folder |
 | s | Toggle priority and recent order |
@@ -229,6 +231,16 @@ the sidebar and leave your leader keys available.
 | ? | Show sidebar keys |
 | q | Hide sidebar |
 
+`Ctrl+Tab` searches loaded history, including connected SSH hosts and
+folded sections. It skips the current thread and unavailable sessions.
+It also counts replies that finished in a background tab, even with
+notifications off. Visiting a tab clears its local unread marker. The
+shortcut does not send a separate mark-as-read request to Codex.
+
+Background replies are ordered by the first unseen completion. For saved
+threads the sidebar uses the first unread turn's completion time when
+available, falling back to thread recency when Codex supplies only an ID.
+
 Priority puts requests for input or approval and errors first, then unread
 results, working threads and idle threads. Newer activity wins within each group.
 Recent order uses time alone. The sidebar remembers sorting and folds.
@@ -236,7 +248,7 @@ Recent order uses time alone. The sidebar remembers sorting and folds.
 | Mark | Meaning |
 |---|---|
 | `!` | Approval, reply or error needing attention |
-| `◆` | Unread result reported by Codex |
+| `◆` | Unread result or a background reply awaiting a visit |
 | `●` | Active work, with the thread's configured model if available |
 | `○` | Idle thread with a running Emacs terminal |
 | `·` | Other saved thread |
