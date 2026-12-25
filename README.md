@@ -306,11 +306,11 @@ in Evil or `g` in plain Emacs. The default history limit is 500 threads.
 
 ## Local usage and pace
 
-Only the sidebar mode line shows how your **local** Codex usage
+The sidebar and thread mode lines show how your **local** Codex usage
 compares with spreading 100% evenly across the current allowance window.
 
 ```text
-60% used 50% ideal 10pp over 3d 12h
+60% used  50% ideal  10pp over  3d 12h left
 ```
 
 Here, half of a seven-day window has elapsed. Usage is 10 percentage
@@ -329,7 +329,9 @@ If Codex omits the duration or reset, the mode line skips the estimate.
 The sidebar reads `account/rateLimits/read` from the local Codex server and
 listens for usage changes. It checks again every five minutes or at the next
 reset while polling is active. Use `gr` in Evil or `g` in plain Emacs to
-refresh manually. The sidebar never requests or displays remote usage.
+refresh manually. SSH tabs show the same local usage. Remote usage is never
+requested or displayed. Terminal mode lines use Emacs's `mode-line-misc-info`
+segment, which is included in Doom's main modeline.
 
 ## Notifications
 

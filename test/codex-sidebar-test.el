@@ -282,20 +282,20 @@
         (delete-process local)
         (delete-process remote)))))
 
-(ert-deftest codex-sidebar-usage-appears-only-once-in-the-sidebar ()
-  (let ((segment '(:eval (codex-sidebar--usage-mode-line))))
-    (dolist (id '("local" (("Build" :host "dev") . "remote")))
-      (with-temp-buffer
-        (setq-local codex-sidebar-thread-id id
-                    mode-line-misc-info '("existing"))
-        (dotimes (_ 2) (codex-sidebar-terminal-mode 1))
-        (should (equal mode-line-misc-info '("existing")))
-        (should-not (member segment mode-line-format))
+(ert-deftest codex-sidebar-usage-segment-is-buffer-local-and-reversible ()
+  (let ((old (default-value 'mode-line-misc-info)))
+    (with-temp-buffer
+      (let ((before mode-line-misc-info))
+        (codex-sidebar-terminal-mode 1)
+        (codex-sidebar-terminal-mode 1)
+        (should (= 1 (cl-count '(:eval (codex-sidebar--usage-mode-line))
+                               mode-line-misc-info :test #'equal)))
+        (should (equal (default-value 'mode-line-misc-info) old))
         (codex-sidebar-terminal-mode -1)
-        (should (equal mode-line-misc-info '("existing")))))
+        (should (equal mode-line-misc-info before))))
     (with-temp-buffer
       (codex-sidebar-mode)
-      (should (= 1 (cl-count segment mode-line-format :test #'equal))))))
+      (should (member '(:eval (codex-sidebar--usage-mode-line)) mode-line-format)))))
 
 (ert-deftest codex-sidebar-rpc-errors-reach-caller-and-release-request ()
   (codex-sidebar-test--isolated

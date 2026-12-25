@@ -1036,6 +1036,17 @@ FORCE bypasses the cache.  Never connect or send a thread ID for this read."
                       (t "Usage unavailable"))
             " ")))
 
+(defun codex-sidebar--terminal-usage (enable)
+  "Add or remove the usage segment locally, retaining other mode-line items."
+  (let ((segment '(:eval (codex-sidebar--usage-mode-line))))
+    (if enable
+        (unless (member segment mode-line-misc-info)
+          (setq-local mode-line-misc-info (cons segment mode-line-misc-info)))
+      (when (member segment mode-line-misc-info)
+        (setq-local mode-line-misc-info (remove segment mode-line-misc-info))
+        (when (equal mode-line-misc-info (default-value 'mode-line-misc-info))
+          (kill-local-variable 'mode-line-misc-info))))))
+
 (defun codex-sidebar--poll ()
   "Refresh visible history and hosts with open terminals being monitored."
   (when (and (not (active-minibuffer-window)) (> codex-sidebar-refresh-interval 0))
@@ -2408,6 +2419,7 @@ Leave the prompt in the composer for review."
 (define-minor-mode codex-sidebar-terminal-mode
   "Show open thread tabs and provide Codex-specific terminal keys."
   :lighter nil
+  (codex-sidebar--terminal-usage codex-sidebar-terminal-mode)
   (if codex-sidebar-terminal-mode
       (progn
         (add-hook 'pre-command-hook #'codex-sidebar--before-visual -10 t)
