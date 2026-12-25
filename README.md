@@ -368,7 +368,11 @@ segment, which is included in Doom's main modeline.
 ## Notifications
 
 Set `(setq codex-sidebar-notify-function #'codex-sidebar-notify)` to receive
-alerts for completed turns, requests for approval or input, and errors.
+alerts for completed turns, questions, approval requests and errors in open
+tabs. The sidebar watches Codex status flags and explicit requests, including
+questions that let work continue while you decide. Closing the sidebar
+keeps monitoring running terminals. Questions in ordinary prose arrive as
+part of the completed reply.
 Press `!` in the sidebar or `C-c !` in a terminal to return to the last tab
 that notified you, even if the tab number has changed.
 
@@ -378,10 +382,18 @@ and the saved thread title, enable `codex-sidebar-notification-details`.
 The notifier never substitutes the first message for a missing title.
 A completion includes elapsed time when Emacs observed the start of the turn.
 
-For a dedicated macOS icon and per-app sound settings, run
-`./macos/install-notifier.sh` from this checkout. The script builds a local
-applet using macOS tools. It leaves an existing app untouched. Then add the
-following settings.
+On macOS, click a banner or choose **Open conversation** to focus that
+conversation in Emacs. The native helper uses a private pipe to the running
+Emacs instance. Each link identifies the thread and its SSH profile even
+after tab reordering or a newer notification. If the tab has closed, Emacs
+can resume it from loaded history while the host is connected. Clicking
+never submits a reply or grants approval.
+
+For clickable banners, a dedicated icon and per-app sound settings, run
+`./macos/install-notifier.sh` from this checkout on macOS 11 or later
+with the Xcode command line tools. The installer leaves existing apps
+untouched. To upgrade the old AppleScript sender, move it out of
+`~/Applications` before installing. Then add the following settings.
 
 ```elisp
 (setq codex-sidebar-notification-app
@@ -391,10 +403,13 @@ following settings.
       '((completed . "Glass") (approval . "Ping") (input . "Tink") (error . "Basso")))
 ```
 
-Use `M-x codex-sidebar-preview-notification` to test a banner. Allow notifications
-and sounds for **Codex Sidebar** in macOS if prompted. With no configured app,
-the notifier falls back to `osascript`. Omit events from the sound list to
-silence them, or set the list to nil. Focus and system settings still apply.
+Use `M-x codex-sidebar-preview-notification` from a Codex tab to test a link.
+Allow notifications and sounds for **Codex Sidebar** in macOS if prompted.
+The old applet and the `osascript` fallback provide display-only alerts.
+The native app bundles the four sounds above from your Mac. Additional
+sounds can be installed in `~/Library/Sounds`. Omit events from the sound
+list to silence them, or set the list to nil. Focus and system settings
+still apply.
 
 ## Configuration
 

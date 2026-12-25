@@ -410,8 +410,13 @@ Never share a control socket across different Emacs instances or profiles."
 
 (defun codex-sidebar--dispatch (message-object &optional process)
   (let ((id (codex-sidebar--get message-object "id"))
+        (method (codex-sidebar--get message-object "method"))
         (profile (and process (process-get process 'codex-remote))))
     (cond
+     ;; A server request can have the same ID as an outstanding client RPC.
+     ;; Observe the request only.  The CLI owns all answers and approvals.
+     ((or (and id method) (equal method "serverRequest/resolved"))
+      (codex-sidebar--observe-request profile method id (gethash "params" message-object)))
      (id
       (when-let* ((pending (gethash id codex-sidebar--pending))
                   ((eq (nth 3 pending) process)))
@@ -703,22 +708,88 @@ end run"
     (truncate-string-to-width
      (string-trim (replace-regexp-in-string "[[:cntrl:]]+" " " text)) width nil nil "…")))
 
-(defun codex-sidebar--desktop-notification (title subtitle body sound)
+(defvar codex-sidebar--notifier nil)
+
+(defun codex-sidebar--notification-key (id)
+  "Opaque identifier for ID, including the full SSH profile if remote."
+  (let ((print-level nil) (print-length nil))
+    (secure-hash 'sha256 (encode-coding-string (prin1-to-string id) 'utf-8))))
+
+(defun codex-sidebar--open-notification (target)
+  "Focus the live tab for TARGET or resume exactly that saved conversation."
+  (let* ((buffer (cl-find target (codex-sidebar--chat-buffers) :test #'equal
+                          :key (lambda (b) (codex-sidebar--notification-key
+                                            (buffer-local-value 'codex-sidebar-thread-id b)))))
+         (thread (unless buffer
+                   (cl-find target (codex-sidebar--all-threads) :test #'equal
+                            :key (lambda (th) (codex-sidebar--notification-key
+                                               (codex-sidebar--thread-key th))))))
+         (window (and buffer (get-buffer-window buffer t)))
+         (display-buffer-overriding-action
+          (when (or (bound-and-true-p codex-sidebar-terminal-mode)
+                    (bound-and-true-p codex-sidebar--reader-source))
+            '((display-buffer-same-window)))))
+    (cond
+     (window (select-window window))
+     (buffer (pop-to-buffer buffer '((display-buffer-use-some-window display-buffer-pop-up-window))))
+     (thread (codex-sidebar--open-thread thread))
+     (t (message "This Codex conversation is no longer available")))
+    (when (or buffer thread)
+      (when buffer (codex-sidebar--remember-tab (selected-window)))
+      (select-frame-set-input-focus (selected-frame)))))
+
+(defun codex-sidebar--notifier-filter (process chunk)
+  "Accept complete click events from the native helper, never Lisp or commands."
+  (let* ((data (concat (process-get process 'partial) chunk))
+         (lines (split-string data "\n" nil)))
+    (process-put process 'partial (car (last lines)))
+    (dolist (line (butlast lines))
+      (cond
+       ((string-match (rx string-start "open " (group (= 64 xdigit)) string-end) line)
+        ;; Dispatch outside the process filter so resuming a tab can run hooks.
+        (run-at-time 0 nil #'codex-sidebar--open-notification (match-string 1 line)))
+       ((equal line "denied") (message "Allow Codex Sidebar in System Settings → Notifications"))
+       ((equal line "failed") (message "Codex could not deliver the macOS notification"))))))
+
+(defun codex-sidebar--native-notification (executable title subtitle body sound target)
+  "Send a single JSON record to EXECUTABLE over a private pipe."
+  (unless (and (process-live-p codex-sidebar--notifier)
+               (equal executable (car (process-command codex-sidebar--notifier))))
+    (when (process-live-p codex-sidebar--notifier) (delete-process codex-sidebar--notifier))
+    (setq codex-sidebar--notifier
+          (make-process :name "codex-sidebar-notifier" :buffer nil :noquery t
+                        :command (list executable "--listen")
+                        :connection-type 'pipe :coding 'utf-8-unix
+                        :filter #'codex-sidebar--notifier-filter
+                        :sentinel (lambda (process _)
+                                    (when (and (eq process codex-sidebar--notifier)
+                                               (not (process-live-p process)))
+                                      (message "Codex notification helper stopped"))))))
+  (process-send-string
+   codex-sidebar--notifier
+   (concat (json-serialize (list :title title :subtitle subtitle :body body
+                                 :sound (or sound "") :target (or target ""))) "\n")))
+
+(defun codex-sidebar--desktop-notification (title subtitle body sound &optional target)
   (when (and (eq system-type 'darwin) (file-executable-p "/usr/bin/osascript"))
     (let* ((default-directory (expand-file-name "~/"))
            (app (and codex-sidebar-notification-app
                      (not (file-remote-p codex-sidebar-notification-app))
                      (expand-file-name codex-sidebar-notification-app)))
+           (native (and app (expand-file-name "Contents/MacOS/CodexSidebarNotifier" app)))
            (sender (if (and app (file-directory-p app))
                        (list "/usr/bin/open" "-gnW" app "--args" "--notify")
                      (list "/usr/bin/osascript" "-e" codex-sidebar--notification-script "--"))))
-      (make-process
-       :name "codex-sidebar-notify" :buffer nil :noquery t :connection-type 'pipe
-       :command (append sender (list title subtitle body (or sound "")))
-       :sentinel (lambda (process _event)
-                   (when (and (eq (process-status process) 'exit)
-                              (/= (process-exit-status process) 0))
-                     (message "Codex could not deliver the macOS notification")))))))
+      (if (and native (file-regular-p native) (file-executable-p native))
+          (codex-sidebar--native-notification native title subtitle body sound target)
+        ;; Support the older AppleScript bundle and installations without an app.
+        (make-process
+         :name "codex-sidebar-notify" :buffer nil :noquery t :connection-type 'pipe
+         :command (append sender (list title subtitle body (or sound "")))
+         :sentinel (lambda (process _event)
+                     (when (and (eq (process-status process) 'exit)
+                                (/= (process-exit-status process) 0))
+                       (message "Codex could not deliver the macOS notification"))))))))
 
 (defun codex-sidebar-notify (event buffer)
   "Notify about EVENT in BUFFER using its saved title when enabled."
@@ -739,14 +810,18 @@ end run"
          (title (concat "Codex · "
                         (pcase event
                           ('approval "Approval needed")
-                          ('input "Waiting for your reply")
+                          ('input "Question for you")
                           ('error "Turn failed")
                           ('completed "Ready for review"))))
-         (body (or name "Press C-c ! in a Codex tab to return to this thread.")))
+         (body (or name (pcase event
+                          ('approval "Review the requested action in Emacs.")
+                          ('input "Codex needs your answer in Emacs.")
+                          (_ "Return to the conversation in Emacs.")))))
     (setq codex-sidebar--last-notified buffer)
     (message "%s  %s%s" title context (if name (concat "  —  " name) ""))
     (codex-sidebar--desktop-notification title context body
-                                         (alist-get event codex-sidebar-notification-sounds))))
+                                         (alist-get event codex-sidebar-notification-sounds)
+                                         (codex-sidebar--notification-key id))))
 
 (defun codex-sidebar-last-notification ()
   "Jump to the last notifying tab even if its number has changed."
@@ -761,11 +836,17 @@ end run"
     (codex-sidebar--remember-tab (selected-window))))
 
 (defun codex-sidebar-preview-notification ()
-  "Request one macOS test notification without touching a thread."
+  "Test a banner.  From a Codex tab, link the banner to that conversation."
   (interactive)
-  (codex-sidebar--desktop-notification
-   "Codex · Ready for review" "Codex Sidebar · Notification preview"
-   "Thread alerts are enabled in Emacs." (alist-get 'completed codex-sidebar-notification-sounds)))
+  (let* ((source (bound-and-true-p codex-sidebar--reader-source))
+         (id (or codex-sidebar-thread-id
+                 (and source (buffer-live-p source)
+                      (buffer-local-value 'codex-sidebar-thread-id source)))))
+    (codex-sidebar--desktop-notification
+     "Codex Sidebar" "Notification preview"
+     (if id "Click to return to this conversation in Emacs." "Thread alerts are enabled in Emacs.")
+     (alist-get 'completed codex-sidebar-notification-sounds)
+     (and id (codex-sidebar--notification-key id)))))
 
 (defvar-local codex-sidebar--unseen-since nil
   "Time of the first background completion since the last visit.")
@@ -824,6 +905,28 @@ end run"
           (codex-sidebar--open-thread oldest))
       (message "No other unread threads"))))
 
+(defvar-local codex-sidebar--waiting-requests nil
+  "Requests awaiting user action in this terminal, keyed by server request ID.")
+
+(defun codex-sidebar--observe-request (profile method request-id params)
+  "Track questions and approvals in PARAMS, including nonblocking questions."
+  (when-let* ((raw (or (codex-sidebar--get params "threadId")
+                       (codex-sidebar--get params "conversationId")))
+              (buffer (codex-sidebar--live-buffer (codex-sidebar--key profile raw)))
+              (kind (pcase method
+                      ((or "item/tool/requestUserInput" "mcpServer/elicitation/request") 'input)
+                      ((or "item/commandExecution/requestApproval" "item/fileChange/requestApproval"
+                           "item/permissions/requestApproval" "applyPatchApproval" "execCommandApproval")
+                       'approval)
+                      ("serverRequest/resolved" 'resolved))))
+    (with-current-buffer buffer
+      (if (eq kind 'resolved)
+          (setq codex-sidebar--waiting-requests
+                (assoc-delete-all (gethash "requestId" params) codex-sidebar--waiting-requests))
+        (unless (assoc request-id codex-sidebar--waiting-requests)
+          (push (cons request-id kind) codex-sidebar--waiting-requests))))
+    (codex-sidebar--observe-activity)))
+
 (defun codex-sidebar--observe-activity ()
   "Track server transitions in live terminals, including polling updates."
   (unless (hash-table-empty-p codex-sidebar--terminals)
@@ -832,7 +935,8 @@ end run"
         (when-let* ((id (codex-sidebar--thread-key thread))
                     (buffer (codex-sidebar--live-buffer id)))
           (let* ((before (gethash id codex-sidebar--activities))
-                 (after (codex-sidebar--activity thread))
+                 (after (or (cdar (buffer-local-value 'codex-sidebar--waiting-requests buffer))
+                            (codex-sidebar--activity thread)))
                  (event (cond ((memq after '(approval input error)) after)
                               ((and (eq before 'working) (memq after '(idle unread)))
                                'completed))))
@@ -843,7 +947,8 @@ end run"
               (with-current-buffer buffer
                 (unless codex-sidebar--unseen-since
                   (setq codex-sidebar--unseen-since (float-time)))))
-            (when (and codex-sidebar-notify-function event before (not (eq before after)))
+            (when (and codex-sidebar-notify-function event (not (eq before after))
+                       (or before (memq event '(input approval))))
               (condition-case err
                   (funcall codex-sidebar-notify-function event buffer)
                 (error (message "Thread notification failed: %s" (error-message-string err))))))))
@@ -861,6 +966,8 @@ end run"
          (let ((status (make-hash-table :test #'equal))
                (result (codex-sidebar--get (gethash "turn" params) "status")))
            (when (equal result "interrupted") (remhash id codex-sidebar--activities))
+           (when-let* ((buffer (codex-sidebar--live-buffer id)))
+             (with-current-buffer buffer (setq codex-sidebar--waiting-requests nil)))
            (puthash "type" (cond ((equal method "turn/started") "active")
                                  ((equal result "failed") "systemError")
                                  (t "idle"))
@@ -1110,17 +1217,19 @@ FORCE bypasses the cache.  Never connect or send a thread ID for this read."
         (codex-sidebar-refresh)))))
 
 (defun codex-sidebar--stop-poll ()
-  (when (timerp codex-sidebar--poll-timer)
-    (cancel-timer codex-sidebar--poll-timer))
-  (setq codex-sidebar--poll-timer nil))
+  ;; A closed sidebar must not silence requests in running terminals.
+  (unless (codex-sidebar--chat-buffers)
+    (when (timerp codex-sidebar--poll-timer)
+      (cancel-timer codex-sidebar--poll-timer))
+    (setq codex-sidebar--poll-timer nil)))
 
 (defun codex-sidebar--start-poll ()
   (when (and (> codex-sidebar-refresh-interval 0) (not (timerp codex-sidebar--poll-timer)))
     (setq codex-sidebar--poll-timer
           (run-at-time codex-sidebar-refresh-interval codex-sidebar-refresh-interval
-                       #'codex-sidebar--poll))
-    (when (derived-mode-p 'codex-sidebar-mode)
-      (add-hook 'kill-buffer-hook #'codex-sidebar--stop-poll nil t))))
+                       #'codex-sidebar--poll)))
+  (when (derived-mode-p 'codex-sidebar-mode)
+    (add-hook 'kill-buffer-hook #'codex-sidebar--stop-poll nil t)))
 
 (defun codex-sidebar-refresh (&optional on-ready)
   "Refresh saved threads, then call ON-READY on success.
@@ -3032,6 +3141,7 @@ counts as a repository, and Projectile's ignored projects are respected."
             (current-buffer))
     (remhash codex-sidebar-thread-id codex-sidebar--activities)
     (remhash codex-sidebar-thread-id codex-sidebar--terminals)
+    (unless (get-buffer "*Codex*") (codex-sidebar--stop-poll))
     (codex-sidebar--terminal-exit (current-buffer) nil)))
 
 (defun codex-sidebar--terminal-command (thread root fresh relay)
