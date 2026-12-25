@@ -173,6 +173,90 @@
           (should (equal "" (process-get process 'partial))))
       (delete-process process))))
 
+(defun codex-sidebar-test--quota (mins percentage reset)
+  (codex-sidebar-test--object "windowDurationMins" mins "usedPercent" percentage "resetsAt" reset))
+
+(ert-deftest codex-sidebar-usage-shows-used-and-next-local-reset ()
+  (let* ((now (floor (float-time (encode-time 0 0 9 4 6 2030))))
+         (later (+ now (* 4 86400)))
+         (soon (+ now 5400))
+         (week (codex-sidebar-test--quota 10080 43 later))
+         (short (codex-sidebar-test--quota 300 7 soon))
+         (weekly (codex-sidebar--usage-text (list week) now))
+         (both (codex-sidebar--usage-text (list week short) now)))
+    (should (string-match-p "7d 43% used" weekly))
+    (should (string-match-p (format-time-string "%d %b %H:%M" later) weekly))
+    (should (string-match-p "5h 7%" both))
+    (should (string-match-p "7d 43%" both))
+    (should (string-match-p "5h resets 10:30" both))
+    (should (string-match-p "57% left" (get-text-property 0 'help-echo both)))
+    (let ((after (codex-sidebar--usage-text (list week short) (1+ soon))))
+      (should-not (string-match-p "10:30" after))
+      (should (string-match-p (format-time-string "%d %b %H:%M" later) after)))
+    (let ((unknown (codex-sidebar--usage-text (list (codex-sidebar-test--quota 300 0 nil)) now)))
+      (should (string-match-p "5h 0% used" unknown))
+      (should-not (string-match-p "00:00" unknown)))))
+
+(ert-deftest codex-sidebar-usage-stays-local-and-coalesces-requests ()
+  (codex-sidebar-test--isolated
+    (let* ((local (make-pipe-process :name "codex-usage-local" :noquery t))
+           (remote (make-pipe-process :name "codex-usage-remote" :noquery t))
+           (codex-sidebar--process local)
+           (codex-sidebar--ready t)
+           (codex-sidebar-thread-id (cons '("Remote" :host "example") "id"))
+           (week (codex-sidebar-test--quota 10080 43 (+ (floor (float-time)) 86400)))
+           (bucket (codex-sidebar-test--object "limitId" "codex" "primary" week))
+           (result (codex-sidebar-test--object
+                    "rateLimitsByLimitId" (codex-sidebar-test--object "codex" bucket)
+                    "rateLimits" (codex-sidebar-test--object
+                                  "primary" (codex-sidebar-test--quota 300 88 nil))))
+           (update (codex-sidebar-test--object
+                    "method" "account/rateLimits/updated" "params"
+                    (codex-sidebar-test--object
+                     "rateLimits" (codex-sidebar-test--object
+                                   "limitId" "codex" "secondary"
+                                   (codex-sidebar-test--quota 300 12 nil)))))
+           sent)
+      (unwind-protect
+          (cl-letf (((symbol-function 'codex-sidebar--send)
+                     (lambda (request proc) (push (cons proc request) sent))))
+            (process-put remote 'codex-remote (car codex-sidebar-thread-id))
+            (codex-sidebar--refresh-usage)
+            (codex-sidebar--refresh-usage)
+            (should (= 1 (length sent)))
+            (should (eq local (caar sent)))
+            (should (equal "account/rateLimits/read" (alist-get 'method (cdar sent))))
+            (should-not (alist-get 'threadId (alist-get 'params (cdar sent))))
+            (codex-sidebar--dispatch
+             (codex-sidebar-test--object "id" (alist-get 'id (cdar sent)) "result" result) local)
+            (codex-sidebar--dispatch update remote)
+            (should (string-match-p "7d 43%% used" (codex-sidebar--usage-mode-line)))
+            (should-not (string-match-p "12%%" (codex-sidebar--usage-mode-line)))
+            (codex-sidebar--dispatch update local)
+            (should (string-match-p "5h 12%%" (codex-sidebar--usage-mode-line)))
+            (should (string-match-p "7d 43%%" (codex-sidebar--usage-mode-line)))
+            (codex-sidebar--refresh-usage)
+            (should (= 1 (length sent)))
+            (delete-process local)
+            (should-not (string-match-p "43%%" (codex-sidebar--usage-mode-line))))
+        (delete-process local)
+        (delete-process remote)))))
+
+(ert-deftest codex-sidebar-usage-segment-is-buffer-local-and-reversible ()
+  (let ((old (default-value 'mode-line-misc-info)))
+    (with-temp-buffer
+      (let ((before mode-line-misc-info))
+        (codex-sidebar-terminal-mode 1)
+        (codex-sidebar-terminal-mode 1)
+        (should (= 1 (cl-count '(:eval (codex-sidebar--usage-mode-line))
+                               mode-line-misc-info :test #'equal)))
+        (should (equal (default-value 'mode-line-misc-info) old))
+        (codex-sidebar-terminal-mode -1)
+        (should (equal mode-line-misc-info before))))
+    (with-temp-buffer
+      (codex-sidebar-mode)
+      (should (member '(:eval (codex-sidebar--usage-mode-line)) mode-line-format)))))
+
 (ert-deftest codex-sidebar-rpc-errors-reach-caller-and-release-request ()
   (codex-sidebar-test--isolated
     (let ((timer (run-at-time 100 nil #'ignore)) error-text)

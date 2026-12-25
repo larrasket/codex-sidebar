@@ -252,6 +252,22 @@ The sidebar responds to status notifications and checks for activity in
 other clients every five seconds while visible. Refresh manually with `gr`
 in Evil or `g` in plain Emacs. The default history limit is 500 threads.
 
+## Local usage and reset time
+
+The sidebar and thread mode lines show the percentage of your **local**
+Codex allowance used and the next reset in Emacs's local time. For example,
+`7d 25% used · resets 12 Jun 09:00` means 75% remains in the seven-day
+window. Hover over the segment for the remaining percentage and full reset
+time for each window. When several windows apply, the earliest reset is
+shown first. The compact sidebar uses ↻ for that reset.
+
+The sidebar reads `account/rateLimits/read` from the local Codex server and
+listens for usage changes. It checks again every five minutes or at the next
+reset while polling is active. Use `gr` in Evil or `g` in plain Emacs to
+refresh manually. SSH tabs show the same local usage. Remote usage is never
+requested or displayed. Terminal mode lines use Emacs's `mode-line-misc-info`
+segment, which is included in Doom's main modeline.
+
 ## Notifications
 
 Set `(setq codex-sidebar-notify-function #'codex-sidebar-notify)` to receive

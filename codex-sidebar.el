@@ -373,6 +373,16 @@ passes its remote command to a shell, so quote each argument separately."
         (if-let* ((failure (codex-sidebar--get message-object "error")))
             (funcall (nth 1 pending) (or (codex-sidebar--get failure "message") "RPC error"))
           (funcall (car pending) (codex-sidebar--get message-object "result")))))
+     ((and process (eq process codex-sidebar--process)
+           (equal (gethash "method" message-object) "account/rateLimits/updated"))
+      (let ((limits (codex-sidebar--get (gethash "params" message-object) "rateLimits")))
+        (when (and limits (member (gethash "limitId" limits) '(nil "codex")))
+          (codex-sidebar--store-usage process limits t))))
+     ((and process (eq process codex-sidebar--process)
+           (equal (gethash "method" message-object) "account/updated"))
+      (codex-sidebar--store-usage process nil)
+      (process-put process 'codex-usage-due 0)
+      (codex-sidebar--refresh-usage))
      ((and (not profile) (equal (gethash "method" message-object) "project/changed"))
       (codex-sidebar--fetch-projects))
      ((member (gethash "method" message-object)
@@ -526,6 +536,7 @@ passes its remote command to a shell, so quote each argument separately."
          (progn (process-put process 'codex-ready t)
                 (codex-sidebar--ssh-refresh profile))
        (setq codex-sidebar--ready t)
+       (codex-sidebar--refresh-usage)
        (codex-sidebar--fetch-projects)
        (let ((queue codex-sidebar--queue))
          (setq codex-sidebar--queue nil)
@@ -755,6 +766,113 @@ end run"
       (codex-sidebar--observe-activity)
       (codex-sidebar--schedule-render))))
 
+;;; Local account usage
+
+(defun codex-sidebar--usage-label (window)
+  "Describe WINDOW by its actual duration, independent of its position."
+  (let ((minutes (gethash "windowDurationMins" window)))
+    (cond ((not (and (integerp minutes) (> minutes 0))) "Usage")
+          ((zerop (% minutes 1440)) (format "%dd" (/ minutes 1440)))
+          ((zerop (% minutes 60)) (format "%dh" (/ minutes 60)))
+          (t (format "%dm" minutes)))))
+
+(defun codex-sidebar--usage-text (windows now &optional compact)
+  "Show usage and the earliest future reset in local time.
+Past windows are omitted until Codex reports fresh percentages."
+  (let (labels details next next-label)
+    (dolist (window windows)
+      (let ((reset (codex-sidebar--get window "resetsAt"))
+            (used (codex-sidebar--get window "usedPercent")))
+        (when (and (integerp used) (or (null reset) (and (integerp reset) (> reset now))))
+          (let ((label (codex-sidebar--usage-label window)))
+            (push (format "%s %d%%" label used) labels)
+            (push (concat (format "%s · %d%% used · %d%% left" label used (max 0 (- 100 used)))
+                          (if reset (format-time-string " · resets %a %d %b %H:%M %Z" reset)
+                            " · reset unknown"))
+                  details)
+            (when (and reset (or (null next) (< reset next)))
+              (setq next reset next-label label))))))
+    (when labels
+      (let* ((many (cdr labels))
+             (short (and compact many))
+             (date (when next
+                     (format-time-string
+                      (if (equal (format-time-string "%F" now) (format-time-string "%F" next))
+                          "%H:%M" "%d %b %H:%M")
+                      next))))
+        (propertize
+         (concat (string-join (nreverse labels) (if short " " " · ")) " used"
+                 (when date (concat (if short " ↻ " " · ")
+                                    (when many (concat next-label " "))
+                                    (unless short "resets ") date)))
+         'help-echo (concat "Local Codex usage\n" (string-join (nreverse details) "\n")))))))
+
+(defun codex-sidebar--store-usage (process limits &optional partial)
+  "Cache only the two local usage windows, merging sparse PARTIAL updates."
+  (let* ((old (and partial (process-get process 'codex-usage)))
+         (windows (list (or (codex-sidebar--get limits "primary") (car old))
+                        (or (codex-sidebar--get limits "secondary") (cadr old))))
+         (now (float-time))
+         (due (+ now 300)))
+    (dolist (window windows)
+      (let ((reset (codex-sidebar--get window "resetsAt")))
+        (when (and (integerp reset) (< now reset due)) (setq due reset))))
+    (process-put process 'codex-usage windows)
+    (process-put process 'codex-usage-due due)
+    (force-mode-line-update t)))
+
+(defun codex-sidebar--refresh-usage (&optional force)
+  "Read local account limits at most every five minutes or on reset.
+FORCE bypasses the cache.  Never connect or send a thread ID for this read."
+  (let ((process codex-sidebar--process))
+    (when (and codex-sidebar--ready (process-live-p process)
+               (not (process-get process 'codex-remote))
+               (not (process-get process 'codex-usage-pending))
+               (or force (>= (float-time) (or (process-get process 'codex-usage-due) 0))))
+      (let ((previous (process-get process 'codex-usage)))
+        (process-put process 'codex-usage-pending t)
+        (codex-sidebar--rpc-now
+         "account/rateLimits/read" '((excludeResetCreditDetails . t))
+         (lambda (response)
+           (process-put process 'codex-usage-pending nil)
+           ;; A live notification may have arrived since this request started.
+           (when (eq previous (process-get process 'codex-usage))
+             (let ((limits (or (codex-sidebar--get (gethash "rateLimitsByLimitId" response) "codex")
+                               (gethash "rateLimits" response))))
+               (codex-sidebar--store-usage
+                process (when (member (codex-sidebar--get limits "limitId") '(nil "codex"))
+                          limits)))))
+         (lambda (_reason)
+           ;; Quota reads are optional.  Do not disturb the thread browser.
+           (process-put process 'codex-usage-pending nil)
+           (process-put process 'codex-usage-due (+ (float-time) 60))
+           (force-mode-line-update t))
+         process)))))
+
+(defun codex-sidebar--usage-mode-line ()
+  "Render the cached local account usage without doing I/O."
+  (let* ((process codex-sidebar--process)
+         (live (and codex-sidebar--ready (process-live-p process)))
+         (usage (and live (codex-sidebar--usage-text
+                           (process-get process 'codex-usage) (float-time)
+                           (derived-mode-p 'codex-sidebar-mode)))))
+    (concat " " (cond (usage (string-replace "%" "%%" usage))
+                      ((not live) "Usage offline")
+                      ((process-get process 'codex-usage-pending) "Usage…")
+                      (t "Usage unavailable"))
+            " ")))
+
+(defun codex-sidebar--terminal-usage (enable)
+  "Add or remove the usage segment locally, retaining other mode-line items."
+  (let ((segment '(:eval (codex-sidebar--usage-mode-line))))
+    (if enable
+        (unless (member segment mode-line-misc-info)
+          (setq-local mode-line-misc-info (cons segment mode-line-misc-info)))
+      (when (member segment mode-line-misc-info)
+        (setq-local mode-line-misc-info (remove segment mode-line-misc-info))
+        (when (equal mode-line-misc-info (default-value 'mode-line-misc-info))
+          (kill-local-variable 'mode-line-misc-info))))))
+
 (defun codex-sidebar--poll ()
   "Refresh visible history and hosts with open terminals being monitored."
   (when (and (not (active-minibuffer-window)) (> codex-sidebar-refresh-interval 0))
@@ -762,6 +880,8 @@ end run"
           (watched (when codex-sidebar-notify-function
                      (mapcar (lambda (buf) (car-safe (buffer-local-value 'codex-sidebar-thread-id buf)))
                              (codex-sidebar--chat-buffers)))))
+      (when (or visible watched (bound-and-true-p codex-sidebar-terminal-mode))
+        (codex-sidebar--refresh-usage))
       (dolist (profile codex-sidebar-remotes)
         (let ((state (codex-sidebar--ssh-state profile)))
           (when (and (not (codex-sidebar--ssh-refreshing state))
@@ -793,6 +913,7 @@ end run"
 Keep the current view on error."
   (interactive)
   (when (called-interactively-p 'interactive)
+    (codex-sidebar--refresh-usage t)
     (dolist (profile codex-sidebar-remotes) (codex-sidebar--ssh-refresh profile))
     (when codex-sidebar--ready (codex-sidebar--fetch-projects)))
   (setq codex-sidebar--refreshing t codex-sidebar--status "Loading history…"
@@ -1851,6 +1972,7 @@ Leave the prompt in the composer for review."
 (define-minor-mode codex-sidebar-terminal-mode
   "Show open thread tabs and provide Codex-specific terminal keys."
   :lighter nil
+  (codex-sidebar--terminal-usage codex-sidebar-terminal-mode)
   (if codex-sidebar-terminal-mode
       (add-hook 'window-buffer-change-functions #'codex-sidebar--remember-tab nil t)
     (remove-hook 'window-buffer-change-functions #'codex-sidebar--remember-tab t))
@@ -2253,7 +2375,8 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
 
 (define-derived-mode codex-sidebar-mode special-mode "Codex"
   "Navigate pinned and recent threads and browse Codex projects."
-  (setq-local truncate-lines t cursor-type 'box))
+  (setq-local truncate-lines t cursor-type 'box
+              mode-line-format '("%e" (:eval (codex-sidebar--usage-mode-line)))))
 
 ;; Give Evil a local prefix map for g.  Overriding the whole special-mode
 ;; map would mask gg and other motion keys, including Doom's leader.
