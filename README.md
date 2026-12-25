@@ -124,7 +124,9 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 | `C-c ]` / `C-c [` | Next / previous thread, wrapping at the ends |
 | `gt` / `gT` in Evil normal state | Next / previous thread |
 | `M-↑` / `M-↓` | Previous / next message |
-| `j` / `k` after a jump | Scroll one line toward newer / older messages |
+| `j` / `k` in Evil normal state | Scroll down / up by line, including counts such as `5k` |
+| `C-b` / `C-f` in Evil normal state | Page up / down |
+| `gg` / `G` in Evil normal state | First message / follow the latest output |
 | `C-c ↑` / `C-c ↓` | Jump straight to the latest reply / bottom |
 | `C-y` / `C-e` in Evil normal or insert state | Scroll one line toward older / newer messages |
 | `C-u` / `C-d` in Evil normal or insert state | Scroll half a window toward older / newer messages |
@@ -142,15 +144,18 @@ of the selected message is highlighted even when several messages fit on
 the same screen. The jump follows the CLI's left-margin `›` and `•`
 markers, skipping the pinned prompt, indented list bullets and the draft.
 
-After jumping, use `j` to scroll down and `k` to scroll up in Evil normal
-or insert state. You can mix these with the mouse wheel and Ctrl scroll
-keys. A non-scrolling command cancels any pending jumps, restores normal
-bindings and runs as usual. Press `C-c ↓` to return directly to input.
+While Codex is replying, enter Evil normal state and press `k` to read
+earlier lines, or `gg` to see the beginning of the thread. Scrolling up
+pauses automatic following while the reply continues. Press `G` to resume
+following and `i` to type. With the Ghostel setup above, Escape enters
+normal state without interrupting the turn.
 
-The scroll keys send wheel events to the full-screen Codex CLI, which owns
-the transcript. They take precedence over the prompt's editing shortcuts
-in both Evil states. With `--no-alt-screen` they scroll Emacs history.
-These bindings apply in buffers with `codex-sidebar-terminal-mode` enabled.
+In insert state, `j` and `k` type normally except immediately after a
+message jump. During a jump they scroll until you use a non-scrolling
+command. Press `C-c ↓` to return directly to the live prompt.
+
+These keys apply only in Codex terminals. They scroll the full-screen
+CLI's own transcript or, with `--no-alt-screen`, Emacs history.
 
 Use the attachment shortcuts at the Codex prompt. On macOS, `C-c C-v` uses
 the system pasteboard to identify Finder file URLs or a clipboard image.

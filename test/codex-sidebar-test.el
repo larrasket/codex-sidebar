@@ -1526,6 +1526,72 @@
               (set-process-query-on-exit-flag process nil))
             (kill-buffer buffer)))))))
 
+(ert-deftest codex-sidebar-evil-scrolls-the-live-transcript-without-a-message-jump ()
+  (skip-unless (and (locate-library "ghostel-module") (require 'evil-ghostel nil t)))
+  (codex-sidebar-test--isolated
+    (let* ((codex-sidebar-executable (expand-file-name "test-cli" directory))
+           (codex-sidebar-terminal-backend 'ghostel)
+           (codex-sidebar-project-open-hook nil)
+           (data (expand-file-name "input" directory))
+           (older "\e[<64;2;2M") (newer "\e[<65;2;2M")
+           buffer)
+      ;; Repaint the active reply after the first scroll. Record every byte,
+      ;; including an accidental Escape, which would interrupt a real turn.
+      (with-temp-file codex-sidebar-executable
+        (insert "#!/bin/sh\nstty raw -echo\n"
+                "printf '\\033[?1049h\\033[?1000h\\033[?1006h• Streaming one\\r\\n› draft'\n"
+                "dd bs=1 count=10 2>/dev/null > input\n"
+                "printf '\\033[H• Streaming two'\n"
+                "exec cat >> input\n"))
+      (set-file-modes codex-sidebar-executable #o700)
+      (save-window-excursion
+        (unwind-protect
+            (progn
+              (codex-sidebar--open-thread (codex-sidebar-test--thread "stream" directory))
+              (setq buffer (current-buffer))
+              (codex-sidebar-test--await-screen "Streaming one")
+              (evil-local-mode 1)
+              (evil-ghostel-mode 1)
+              (evil-ghostel-toggle-send-escape 3)
+              (evil-insert-state)
+              (execute-kbd-macro (kbd "<escape>"))
+              (should (evil-normal-state-p))
+              (should-not codex-sidebar--reply-scroll-mode)
+              (should (eq (key-binding "k") #'codex-sidebar-scroll-line-up))
+              (execute-kbd-macro "k")
+              (codex-sidebar-test--await-screen "Streaming two")
+              (execute-kbd-macro (kbd "2 k j C-b C-f g g G"))
+              (should (evil-normal-state-p))
+              (should (string-match-p "› draft" (buffer-string)))
+              (execute-kbd-macro (kbd "i j k"))
+              (should (evil-insert-state-p))
+              (codex-sidebar-test--await-input
+               data (concat older older older newer "\e[5~\e[6~\e[1;5H\e[1;5Fjk"))
+              (evil-normal-state)
+              (codex-sidebar-terminal-mode -1)
+              (should-not (eq (key-binding "k") #'codex-sidebar-scroll-line-up))
+              (should-not (eq (key-binding "G") #'codex-sidebar-bottom)))
+          (when (buffer-live-p buffer)
+            (when-let* ((process (get-buffer-process buffer)))
+              (set-process-query-on-exit-flag process nil))
+            (kill-buffer buffer)))))))
+
+(ert-deftest codex-sidebar-evil-page-scroll-uses-emacs-for-native-scrollback ()
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (let ((codex-sidebar-cli-arguments '("--no-alt-screen")) actions)
+        (insert "First\nLast\n› draft")
+        (codex-sidebar-top)
+        (should (bobp))
+        (cl-letf (((symbol-function 'scroll-down) (lambda (&optional _) (push 'up actions)))
+                  ((symbol-function 'scroll-up) (lambda (&optional _) (push 'down actions))))
+          (codex-sidebar-scroll-page-up 2)
+          (codex-sidebar-scroll-page-down 1)
+          (should (equal (nreverse actions) '(up up down))))
+        (codex-sidebar-bottom)
+        (should (eobp))))))
+
 (ert-deftest codex-sidebar-reply-jk-scroll-in-both-evil-states-and-release-the-prompt ()
   (skip-unless (and (locate-library "ghostel-module") (require 'evil-ghostel nil t)))
   (codex-sidebar-test--isolated

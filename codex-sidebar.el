@@ -1963,6 +1963,15 @@ Default to the current tab.  Honor the terminal's normal kill queries."
               (memq (event-basic-type last-command-event) '(wheel-up wheel-down mouse-4 mouse-5)))
     (codex-sidebar--reply-scroll-mode -1)))
 
+(defun codex-sidebar-top ()
+  "Show the beginning of the transcript without interrupting the turn."
+  (interactive)
+  (codex-sidebar--cancel-reply-jump)
+  (codex-sidebar--clear-message)
+  (if (codex-sidebar--scrollback-p)
+      (goto-char (point-min))
+    (codex-sidebar--terminal-input "\e[1;5H"))) ; Ctrl-Home
+
 (defun codex-sidebar-bottom ()
   "Return to the latest output and follow the conversation."
   (interactive)
@@ -2175,6 +2184,26 @@ Never block Emacs while waiting for a terminal redraw or an SSH round trip."
   (codex-sidebar--scroll (if count (prefix-numeric-value count)
                            (max 1 (/ (window-body-height) 2)))))
 
+(defun codex-sidebar--scroll-pages (pages)
+  "Scroll PAGES of transcript, using negative numbers for older output."
+  (let ((older (< pages 0))
+        (count (min 1000 (abs pages))))
+    (if (codex-sidebar--scrollback-p)
+        (dotimes (_ count) (if older (scroll-down) (scroll-up)))
+      ;; Codex knows how many rows the draft and streaming status occupy.
+      (codex-sidebar--terminal-input
+       (apply #'concat (make-list count (if older "\e[5~" "\e[6~")))))))
+
+(defun codex-sidebar-scroll-page-up (count)
+  "Scroll COUNT pages toward older messages."
+  (interactive "p")
+  (codex-sidebar--scroll-pages (- count)))
+
+(defun codex-sidebar-scroll-page-down (count)
+  "Scroll COUNT pages toward newer messages."
+  (interactive "p")
+  (codex-sidebar--scroll-pages count))
+
 (defun codex-sidebar--file-input (file)
   "Return a safe quoted path for Codex's interactive paste handler."
   (when (or (string-match-p "[[:cntrl:]]" (expand-file-name file)) (file-remote-p file)
@@ -2345,7 +2374,15 @@ Keep Meta keys and terminal-frame escape sequences intact."
   (evil-define-minor-mode-key '(normal insert) 'codex-sidebar--reply-scroll-mode
     "j" #'codex-sidebar-scroll-line-down
     "k" #'codex-sidebar-scroll-line-up)
+  ;; A streaming redraw moves the terminal cursor.  In normal state
+  ;; navigate the transcript itself, independently of reply jumps.
   (evil-define-minor-mode-key 'normal 'codex-sidebar-terminal-mode
+    "j" #'codex-sidebar-scroll-line-down
+    "k" #'codex-sidebar-scroll-line-up
+    "gg" #'codex-sidebar-top
+    "G" #'codex-sidebar-bottom
+    (kbd "C-b") #'codex-sidebar-scroll-page-up
+    (kbd "C-f") #'codex-sidebar-scroll-page-down
     "gt" #'codex-sidebar-next-tab
     "gT" #'codex-sidebar-previous-tab))
 
@@ -2653,6 +2690,7 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (princ "Shift-Tab   Switch between the sidebar and the originating panel\n")
     (princ "M-[ / M-]   Previous / next tab (also C-[ / C-])\n")
     (princ "M-↑ / M-↓   Previous / next message, then scroll with j and k\n")
+    (princ "Evil normal  j/k lines, C-d/C-u half pages, C-f/C-b pages, gg/G top/bottom\n")
     (princ "C-c ↑ / ↓   Start of latest reply / bottom\n")
     (princ "Ctrl+Tab    Open oldest unread thread\n")
     (princ "C-c ← / →   Back / forward through visited thread tabs\n")
