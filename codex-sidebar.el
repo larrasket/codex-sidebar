@@ -29,7 +29,8 @@
 (declare-function evil-scroll-down "evil-commands" (count))
 (declare-function evil-scroll-page-up "evil-commands" (count))
 (declare-function evil-scroll-page-down "evil-commands" (count))
-(declare-function gfm-view-mode "markdown-mode" ())
+(declare-function org-cycle "org-cycle" (&optional arg))
+(defvar org-inhibit-startup)
 (defvar evil-visual-mark)
 (defvar evil-visual-point)
 (declare-function evil-set-initial-state "evil-core" (mode state))
@@ -2054,24 +2055,51 @@ Default to the current tab.  Honor the terminal's normal kill queries."
 (defvar-local codex-sidebar--reader nil)
 (defvar-local codex-sidebar--reader-row nil)
 
-(define-derived-mode codex-sidebar-response-mode special-mode "Response"
-  "Read a response when markdown-mode is unavailable.")
+(defconst codex-sidebar--markdown-markup
+  (rx (or (any "*~`|_$[")
+          (seq line-start (* blank)
+               (or ">" (seq (+ "#") blank) (seq (any "-+") blank)
+                   (seq (or (+ "=") (+ "-")) line-end)))))
+  "Signs that a saved message may contain Markdown formatting.")
+
+(defun codex-sidebar--org-text (text)
+  "Convert saved Markdown TEXT to Org locally, keeping TEXT on failure.
+Leave plain replies alone so their indentation and blank lines survive."
+  (let ((default-directory (expand-file-name "~/"))
+        (coding-system-for-read 'utf-8-unix)
+        (coding-system-for-write 'utf-8-unix))
+    (if-let* (((string-match-p codex-sidebar--markdown-markup text))
+              (pandoc (executable-find "pandoc")))
+        (with-temp-buffer
+          (insert text)
+          ;; Avoid generated CUSTOM_ID drawers and dropped front matter.
+          (let ((status (ignore-error file-error
+                          (call-process-region
+                           (point-min) (point-max) pandoc t '(t nil) nil
+                           "--sandbox" "--to=org" "--wrap=preserve"
+                           "--from=gfm-gfm_auto_identifiers-yaml_metadata_block-raw_html")))
+                (result (buffer-string)))
+            (cond ((or (not (equal status 0)) (string-blank-p result)) text)
+                  ((string-suffix-p "\n" text) result)
+                  (t (string-remove-suffix "\n" result)))))
+      text)))
 
 (defun codex-sidebar--response-text (beg end delete)
-  "Yank the original Markdown between BEG and END, including hidden markup."
+  "Yank Org text between BEG and END, including hidden markup."
   (if delete (user-error "The response is read-only")
     (buffer-substring-no-properties beg end)))
 
 (defun codex-sidebar--setup-reader (source row)
-  "Render the selected ROW from SOURCE without changing its text."
-  (if (and (require 'markdown-mode nil t) (fboundp 'gfm-view-mode))
-      (progn
-        (gfm-view-mode)
-        ;; Do not activate major modes named by arbitrary language fences.
-        (setq-local markdown-fontify-code-blocks-natively nil
-                    markdown-hide-markup t markdown-hide-urls t
-                    markdown-header-scaling t))
-    (codex-sidebar-response-mode))
+  "Prepare a read-only Org buffer for the selected ROW from SOURCE."
+  ;; Initialize on an empty buffer.  Replies are data, not startup settings
+  ;; or a list of language modes to load for source block fontification.
+  (require 'org)
+  (let ((org-inhibit-startup t)) (org-mode))
+  (setq-local buffer-read-only t
+              org-hide-emphasis-markers t
+              org-use-sub-superscripts nil
+              org-src-fontify-natively nil
+              org-confirm-babel-evaluate t)
   (buffer-disable-undo)
   (visual-line-mode 1)
   (setq-local codex-sidebar--reader-source source codex-sidebar--reader-row row
@@ -2247,8 +2275,9 @@ Default to the current tab.  Honor the terminal's normal kill queries."
                  (and codex-sidebar--ready (process-live-p codex-sidebar--process))))
       (cl-labels
           ((show (match)
-             (if reader (codex-sidebar--expand-excerpt (car match))
-               (codex-sidebar--show-response start match)))
+             (let ((text (codex-sidebar--org-text (car match))))
+               (if reader (codex-sidebar--expand-excerpt text)
+                 (codex-sidebar--show-response start (cons text (cdr match))))))
            (fresh (scope cursor)
              (let ((key (cons scope cursor)))
                (unless (gethash key seen) (puthash key t seen))))
@@ -2795,6 +2824,8 @@ Keep Meta keys and terminal-frame escape sequences intact."
   (evil-define-minor-mode-key 'normal 'codex-sidebar--reader-source
     "i" #'codex-sidebar-response-insert
     "q" #'codex-sidebar-response-quit
+    (kbd "TAB") #'org-cycle
+    (kbd "<tab>") #'org-cycle
     "gt" (codex-sidebar--reader-navigation #'codex-sidebar-next-tab)
     "gT" (codex-sidebar--reader-navigation #'codex-sidebar-previous-tab)
     (kbd "<escape>") #'codex-sidebar-response-quit)

@@ -18,8 +18,9 @@ scraping, or API key is needed beyond normal Codex CLI login.
   `ghostel-exec` (tested with 0.69.0) and its native module. The sidebar
   loads the selected backend only when it needs to start a terminal.
 - Codex CLI on Emacs's `exec-path`, signed in using your normal setup.
-- Optional `markdown-mode` for the read-only GitHub Flavored Markdown
-  message viewer. Without it, the same controls work in plain text.
+- The read-only message viewer uses Emacs's built-in Org mode. Install
+  Pandoc with `--sandbox` support on Emacs's `exec-path` to convert Markdown
+  to Org. Without it, the reader keeps the original text.
 - The app-server methods `thread/list`, `thread/loaded/list`, `thread/name/set`, and
   `thread/archive`. Undo uses `thread/unarchive`. Pinning requires
   `threadSection/list`, `threadSection/create` and `thread/section/move`.
@@ -177,12 +178,15 @@ the terminal. Press `Esc` to open that message. If you press the arrows
 several times quickly, the reader waits for the last jump to finish.
 Press `i` to return to your draft or `q` to return to the selected row.
 
-The reader opens immediately with the visible rows from that message.
-It fills in the saved Markdown in the same buffer, preserving your
-selection. Headings, links, emphasis and fenced code are styled for
-reading. Yanking keeps the underlying Markdown. Use `C-d` / `C-u` for
-half pages and `C-f` / `C-b` for full pages, including in visual state.
-`gg V G y` copies the entire message in the reader.
+The reader opens immediately in Org mode with the visible rows. As soon
+as the saved message arrives, it fills the same buffer and preserves your
+selection. Pandoc runs locally, even for SSH threads, and converts Markdown
+headings, links, lists, tables and code blocks into Org syntax. Use `TAB`
+on a heading to fold or expand it.
+
+Use `C-d` / `C-u` for half pages and `C-f` / `C-b` for full pages, including
+in visual state. Yanking copies Org text, including hidden link targets
+and emphasis markers. `gg V G y` copies the entire message.
 
 The reader pages through `thread/turns/list` on the thread's own server.
 It also checks `thread/items/list` for intermediate messages in the
