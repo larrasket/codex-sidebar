@@ -2915,11 +2915,27 @@ Leave the prompt in the composer for review."
   (interactive)
   (codex-sidebar--terminal-input "\t"))
 
+(defun codex-sidebar--queued-question-p ()
+  "Whether the terminal footer advertises Shift-Left for queued questions."
+  (save-excursion
+    (save-match-data
+      (goto-char (point-max))
+      (forward-line -20)
+      (re-search-forward
+       (rx line-start (* blank) "?" (+ blank) (+ digit) " question" (? "s") (* blank) "\n"
+           (* blank) "⇧←" (+ blank) "to answer" (* blank) line-end)
+       nil t))))
+
 (defun codex-sidebar-send-backtab ()
-  "Forward Shift-Tab to Codex, including its queued question picker."
+  "Open a queued question when prompted, otherwise send Shift-Tab."
   (interactive)
   (codex-sidebar--end-reading)
-  (codex-sidebar--terminal-input "\e[Z"))
+  (codex-sidebar--terminal-input (if (codex-sidebar--queued-question-p) "\e[1;2D" "\e[Z")))
+
+(defconst codex-sidebar--question-key
+  '(menu-item "" codex-sidebar-send-backtab :filter
+    (lambda (cmd) (when (codex-sidebar--queued-question-p) cmd)))
+  "Let Shift-Left reach the question picker ahead of Evil word motions.")
 
 (defvar codex-sidebar-terminal-mode-map
   (let ((map (make-sparse-keymap)))
@@ -2927,6 +2943,7 @@ Leave the prompt in the composer for review."
     (define-key map (kbd "M-k") #'codex-sidebar-search)
     (define-key map (kbd "TAB") #'codex-sidebar-send-tab)
     (define-key map [backtab] #'codex-sidebar-send-backtab)
+    (define-key map [S-left] codex-sidebar--question-key)
     (define-key map (kbd "<tab>") #'codex-sidebar-send-tab)
     (define-key map [S-tab] #'codex-sidebar-send-backtab)
     (define-key map [f18] #'codex-sidebar-open)
@@ -3049,6 +3066,7 @@ Keep Meta keys and terminal-frame escape sequences intact."
     (kbd "C-]") #'codex-sidebar-next-tab
     (kbd "TAB") #'codex-sidebar-send-tab
     [backtab] #'codex-sidebar-send-backtab
+    [S-left] codex-sidebar--question-key
     (kbd "<tab>") #'codex-sidebar-send-tab
     [S-tab] #'codex-sidebar-send-backtab
     (kbd "C-y") (codex-sidebar--live-key #'codex-sidebar-scroll-line-up)
@@ -3485,7 +3503,7 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (princ "Thread navigation\n\n")
     (princ "M-k         Find a conversation by title, project or SSH host\n")
     (princ "Caps / F18  Switch between the sidebar and the originating panel\n")
-    (princ "Shift-Tab   Send Shift-Tab to Codex to answer queued questions\n")
+    (princ "Shift-Tab   Open a queued question at ⇧← to answer, otherwise send Shift-Tab\n")
     (princ "M-[ / M-]   Previous / next tab (also C-[ / C-])\n")
     (princ "M-↑ / M-↓   Previous / next message, then scroll with j and k\n")
     (princ "C-c r / gr   Read response (also Esc after a message jump)\n")

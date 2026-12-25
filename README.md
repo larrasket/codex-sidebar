@@ -121,7 +121,8 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 | Keys in a thread | Action |
 |---|---|
 | `M-k` | Find and open a conversation in this panel |
-| `Shift-Tab` | Send Shift-Tab to Codex, including to answer queued questions |
+| `Shift-Tab` | Open queued questions when the footer says `⇧← to answer`. Otherwise send Shift-Tab |
+| `Shift-Left` | Open the same question picker at that prompt. Otherwise keep the usual Shift-Left binding |
 | `F18` or mapped `Caps Lock` | Focus the sidebar on this thread, revealing it if needed |
 | `Tab` or `C-c Tab` | Forward Tab to the Codex CLI for completion |
 | `C-[` / `C-]` or `M-[` / `M-]` | Previous / next thread in tab order, in Evil normal or insert state |

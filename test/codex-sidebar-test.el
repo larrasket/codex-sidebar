@@ -1832,6 +1832,33 @@
    (list (codex-sidebar-test--object
           "items" (list (codex-sidebar-test--object "type" "agentMessage" "text" text))))))
 
+(ert-deftest codex-sidebar-queued-question-uses-shift-left-only-at-the-answer-hint ()
+  (codex-sidebar-test--with-replies
+    (let ((expected "") (window (selected-window)))
+      (dolist (state '(insert normal))
+        (evil-change-state state)
+        (let ((usual-left (key-binding [S-left])))
+          (ghostel-write-output
+           (encode-coding-string
+            (concat "\e[2J\e[12;1H• Queued follow-up inputs\r\n  ? \e[34m"
+                    (if (eq state 'insert) "1 question" "2 questions")
+                    "\e[0m\r\n    ⇧← to answer\r\n\r\n› unsent draft") 'utf-8) t)
+          (codex-sidebar-test--await-screen "Queued follow-up inputs")
+          (dolist (key '([S-tab] [backtab] [S-left]))
+            (execute-kbd-macro key)
+            (setq expected (concat expected "\e[1;2D"))
+            (codex-sidebar-test--await-input data expected)
+            (should (eq window (selected-window)))
+            (should (eq buffer (current-buffer))))
+          ;; An ordinary mention of the shortcut in a reply is not a picker.
+          (ghostel-write-output
+           (encode-coding-string "\e[2J\e[12;1H• Press ⇧← to answer\r\n› unsent draft" 'utf-8) t)
+          (codex-sidebar-test--await-screen "Press")
+          (should (eq usual-left (key-binding [S-left])))
+          (execute-kbd-macro [S-tab])
+          (setq expected (concat expected "\e[Z"))
+          (codex-sidebar-test--await-input data expected))))))
+
 (ert-deftest codex-sidebar-search-from-terminal-and-reader-keeps-the-panel ()
   (codex-sidebar-test--with-replies
     (let* ((panel (selected-window))
