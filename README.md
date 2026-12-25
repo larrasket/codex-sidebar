@@ -190,21 +190,30 @@ in your SSH configuration. Store personal settings outside shared dotfiles.
   support POSIX command quoting. Set `:executable` if the noninteractive
   shell cannot find `codex`. Use the same remote account and `CODEX_HOME`
   as the other Codex client.
-- The host needs a running Codex daemon with `app-server proxy` and a CLI
-  supporting `--remote unix://`. To start a stopped daemon, run
-  `codex app-server daemon start` on that host.
+- The host needs a running Codex daemon with `app-server proxy`. To start a
+  stopped daemon, run `codex app-server daemon start` on that host. Use a
+  compatible local Codex CLI that supports `--remote unix://PATH`.
 - Under **Remote**, press Enter on a host to connect or reconnect. Tab folds
   rows without connecting. Press `x` to disconnect the metadata channel.
-  Open terminals keep their own SSH connections. A disconnected host retains
+  Open terminals keep their own SSH channels. A disconnected host retains
   its last list in memory. Reconnect before changing its threads.
 - Each host shows its own unarchived history, with pinned threads first.
   Search includes the host label. Enter resumes a thread in its saved directory.
   Press `n` on a host to start in its configured directory or on a thread to
   use that thread's directory. Remote directories stay out of local Projectile.
-- Emacs starts OpenSSH in batch mode with strict host checking. Metadata uses
-  a binary pipe. Terminals use a separate PTY. The sidebar disables agent
-  forwarding and port forwarding. It does not transfer clipboard images,
-  local attachments, local CLI options or Codex credentials.
+- New and resumed tabs run the Codex interface locally. Typing and scrolling
+  through loaded history stay responsive even on a slow connection. The
+  remote daemon manages the thread and runs commands in the remote project.
+  Each tab connects through a private Unix socket in Emacs. The sidebar and
+  tabs on the same host profile reuse one authenticated OpenSSH connection,
+  which expires 30 seconds after the last channel closes.
+- To run the interface on the host, add `:ui remote` to its profile. Emacs
+  also uses this mode when it lacks Unix socket support. The remote CLI
+  must then support `--remote unix://`. Changes apply when a tab opens.
+  Save any unsent draft before closing and reopening an existing tab.
+- Emacs starts OpenSSH in batch mode with strict host checking and disables
+  agent and port forwarding. The sidebar disables its file and clipboard
+  attachment commands for remote tabs and omits local CLI options.
 - See `*Codex SSH NAME log*` for diagnostics. An idle, folded host needs no
   periodic history checks unless it has an open tab.
 

@@ -63,10 +63,11 @@ Install the selected package and its native module separately."
 HOST is an OpenSSH destination or alias.  DIR is an absolute remote
 directory for new threads.  Optional :executable defaults to \"codex\".
 The remote Codex app-server daemon must already be running.  Connections
-are made only when explicitly requested."
+are made only when explicitly requested.  The UI runs locally by default.
+Set :ui to remote to run the entire CLI in an SSH terminal instead."
   :type '(repeat (cons (string :tag "Name")
                        (plist :options ((:host string) (:directory string)
-                                        (:executable string))))))
+                                        (:executable string) (:ui (choice (const local) (const remote))))))))
 
 (defcustom codex-sidebar-width 42 "Sidebar width in columns." :type 'integer)
 (defcustom codex-sidebar-history-limit 500 "Maximum recent threads to fetch." :type 'integer)
@@ -157,6 +158,36 @@ passes its remote command to a shell, so quote each argument separately."
           "-o" "ClearAllForwardings=yes" "-o" "ForwardAgent=no"
           "-o" "ConnectTimeout=10" "-o" "ServerAliveInterval=30"
           "--" host (concat "exec " (mapconcat #'shell-quote-argument command " ")))))
+
+(defvar codex-sidebar--ssh-controls (make-hash-table :test #'equal)
+  "Private OpenSSH control socket paths by complete host profile.")
+
+(defun codex-sidebar--local-ui-p (profile)
+  "Whether PROFILE can use a local CLI with a private Unix socket."
+  (and profile (not (eq (plist-get (cdr profile) :ui) 'remote))
+       (featurep 'make-network-process '(:family local))))
+
+(defun codex-sidebar--ssh-proxy-command (profile)
+  "Build the app-server proxy command shared by the browser and UI.
+OpenSSH multiplexes independent channels over one authenticated connection.
+Never share a control socket across different Emacs instances or profiles."
+  (let ((command (codex-sidebar--ssh-command profile '("app-server" "proxy"))))
+    (if (not (codex-sidebar--local-ui-p profile)) command
+      (let ((path (or (gethash profile codex-sidebar--ssh-controls)
+                      (puthash profile (expand-file-name "mux" (make-temp-file "codex-ssh-" t))
+                               codex-sidebar--ssh-controls))))
+        (append (list (car command) "-S" path "-o" "ControlMaster=auto"
+                      "-o" "ControlPersist=30s")
+                (cdr command))))))
+
+(defun codex-sidebar--clear-ssh-controls ()
+  "Remove local control sockets on exit.  OpenSSH expires idle masters."
+  (maphash (lambda (_profile socket)
+             (ignore-errors
+               (when (file-exists-p socket) (delete-file socket))
+               (delete-directory (file-name-directory socket))))
+           codex-sidebar--ssh-controls)
+  (clrhash codex-sidebar--ssh-controls))
 
 (defun codex-sidebar--key (profile id)
   "Qualify ID by PROFILE within Emacs only."
@@ -492,7 +523,7 @@ passes its remote command to a shell, so quote each argument separately."
       (let ((process
              (make-process :name "codex-sidebar-ssh" :buffer nil
                            :stderr (get-buffer-create (format "*Codex SSH %s log*" (car profile)))
-                           :command (codex-sidebar--ssh-command profile '("app-server" "proxy"))
+                           :command (codex-sidebar--ssh-proxy-command profile)
                            :coding 'binary :connection-type 'pipe :noquery t
                            :filter #'codex-sidebar--wire-filter :sentinel #'codex-sidebar--sentinel)))
         (process-put process 'codex-remote profile)
@@ -2386,9 +2417,94 @@ Keep Meta keys and terminal-frame escape sequences intact."
     "gt" #'codex-sidebar-next-tab
     "gT" #'codex-sidebar-previous-tab))
 
+;;; Local UI for remote threads
+
+(defvar-local codex-sidebar--relay nil
+  "Private Unix socket serving this terminal's local Codex UI.")
+
+(defun codex-sidebar--relay-closed (process _event)
+  "Close both ends of one UI connection when either PROCESS exits."
+  (unless (process-live-p process)
+    (when-let* ((listener (process-get process 'codex-listener)))
+      (process-put listener 'codex-clients (delq process (process-get listener 'codex-clients))))
+    (when-let* ((peer (process-get process 'codex-peer)))
+      (process-put process 'codex-peer nil)
+      (when (process-live-p peer) (delete-process peer)))))
+
+(defun codex-sidebar--relay-bytes (process bytes)
+  "Pass opaque app-server BYTES from PROCESS to its peer."
+  (let ((peer (process-get process 'codex-peer)))
+    (if (process-live-p peer)
+        (condition-case nil
+            (process-send-string peer bytes)
+          (error (delete-process process)))
+      (delete-process process))))
+
+(defun codex-sidebar--relay-accept (profile listener client _message)
+  "Connect CLIENT on LISTENER to PROFILE's existing Codex daemon.
+Use a separate binary SSH channel for each connection, including
+reconnects.  Only the local Codex CLI handles terminal input and redraws."
+  (let ((default-directory (expand-file-name "~/")))
+    (condition-case err
+        (let ((ssh (make-process
+                    :name "codex-sidebar-ui-ssh" :buffer nil :noquery t
+                    :command (codex-sidebar--ssh-proxy-command profile)
+                    :stderr (get-buffer-create (format "*Codex SSH %s log*" (car profile)))
+                    :coding 'binary :connection-type 'pipe
+                    :filter #'codex-sidebar--relay-bytes :sentinel #'codex-sidebar--relay-closed)))
+          (process-put client 'codex-listener listener)
+          (process-put listener 'codex-clients (cons client (process-get listener 'codex-clients)))
+          (process-put client 'codex-peer ssh)
+          (process-put ssh 'codex-peer client))
+      (error
+       (delete-process client)
+       (message "Codex SSH (%s): %s" (car profile) (error-message-string err))))))
+
+(defun codex-sidebar--start-relay (profile)
+  "Listen for one terminal's Codex UI in a private local directory."
+  (let* ((default-directory (expand-file-name "~/"))
+         (dir (make-temp-file "codex-ui-" t))
+         (socket (expand-file-name "ui.sock" dir))
+         listener)
+    (unwind-protect
+        (progn
+          (setq listener
+                (make-network-process
+                 :name "codex-sidebar-ui" :family 'local :service socket :server t
+                 :buffer nil :coding 'binary :noquery t
+                 :filter #'codex-sidebar--relay-bytes :sentinel #'codex-sidebar--relay-closed
+                 :log (apply-partially #'codex-sidebar--relay-accept profile)))
+          (process-put listener 'codex-socket socket)
+          listener)
+      (unless listener
+        (when (file-exists-p socket) (delete-file socket))
+        (delete-directory dir)))))
+
+(defun codex-sidebar--stop-relay (listener)
+  "Release LISTENER, its SSH connections and its private directory."
+  (when-let* ((listener) (socket (process-get listener 'codex-socket)))
+    (process-put listener 'codex-socket nil)
+    (when (process-live-p listener) (delete-process listener))
+    (dolist (client (copy-sequence (process-get listener 'codex-clients)))
+      (when (process-live-p client) (delete-process client)))
+    (ignore-errors (delete-file socket))
+    (ignore-errors (delete-directory (file-name-directory socket)))))
+
+(defun codex-sidebar--stop-relays ()
+  "Close any remaining UI sockets on Emacs shutdown."
+  (dolist (process (process-list))
+    ;; Emacs copies the listener's process properties to accepted clients.
+    (when (and (eq (process-status process) 'listen) (process-get process 'codex-socket))
+      (codex-sidebar--stop-relay process)))
+  (codex-sidebar--clear-ssh-controls))
+
+(add-hook 'kill-emacs-hook #'codex-sidebar--stop-relays)
+
 (defun codex-sidebar--terminal-exit (buffer _event)
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
+      (codex-sidebar--stop-relay codex-sidebar--relay)
+      (setq codex-sidebar--relay nil)
       (let ((profile (car-safe codex-sidebar-thread-id)))
         (setq codex-sidebar--starting
               (delete (codex-sidebar--key profile codex-sidebar-project-root) codex-sidebar--starting))
@@ -2447,36 +2563,48 @@ counts as a repository, and Projectile's ignored projects are respected."
     (remhash codex-sidebar-thread-id codex-sidebar--terminals)
     (codex-sidebar--terminal-exit (current-buffer) nil)))
 
+(defun codex-sidebar--terminal-command (thread root fresh relay)
+  "Build the CLI argv for THREAD in ROOT, starting a new thread if FRESH.
+RELAY is the local UI socket for an SSH thread.  Never use the local
+server, local project flags or a local working directory for a remote root."
+  (let* ((profile (gethash :remote thread))
+         (endpoint (cond (relay (concat "unix://" (process-get relay 'codex-socket)))
+                         (profile "unix://")
+                         (t codex-sidebar-remote-endpoint)))
+         (args (append (unless fresh '("resume")) (list "--cd" root)
+                       (when endpoint (list "--remote" endpoint))
+                       (unless profile codex-sidebar-cli-arguments)
+                       (unless fresh (list (gethash "id" thread))))))
+    (if (and profile (not relay)) (codex-sidebar--ssh-command profile args t)
+      (cons codex-sidebar-executable args))))
+
 (defun codex-sidebar--launch (thread root fresh)
   "Display and start THREAD in ROOT, omitting resume for a FRESH thread."
   (let* ((id (gethash "id" thread))
          (profile (gethash :remote thread))
-         (endpoint (if profile "unix://" codex-sidebar-remote-endpoint))
-         (args (append (unless fresh '("resume")) (list "--cd" root)
-                       (when endpoint (list "--remote" endpoint))
-                       (unless profile codex-sidebar-cli-arguments)
-                       (unless fresh (list id))))
-         (command (if profile (codex-sidebar--ssh-command profile args t)
-                    (cons codex-sidebar-executable args)))
          (layout (current-window-configuration))
          (buffer (generate-new-buffer
                   (format "*codex %s %.8s*"
                           (or (car profile) (file-name-nondirectory (directory-file-name root))) id)))
-         started)
+         relay started)
     (unwind-protect
         (progn
-          (unless (executable-find (car command))
-            (user-error "Cannot find %s" (car command)))
-          ;; Both terminal emulators size the PTY from the displayed window.
-          (pop-to-buffer buffer '((display-buffer-use-some-window display-buffer-pop-up-window)))
-          (setq default-directory (if profile (expand-file-name "~/") root))
-          (let ((codex-sidebar-executable (car command)))
-            (pcase codex-sidebar-terminal-backend
-              ('ghostel (codex-sidebar--start-ghostel (cdr command)))
-              ('vterm (codex-sidebar--start-vterm (cdr command)))
-              (_ (user-error "Unknown Codex terminal backend: %s" codex-sidebar-terminal-backend))))
+          (when (codex-sidebar--local-ui-p profile)
+            (setq relay (codex-sidebar--start-relay profile)))
+          (let ((command (codex-sidebar--terminal-command thread root fresh relay)))
+            (unless (executable-find (car command))
+              (user-error "Cannot find %s" (car command)))
+            ;; Both terminal emulators size the PTY from the displayed window.
+            (pop-to-buffer buffer '((display-buffer-use-some-window display-buffer-pop-up-window)))
+            (setq default-directory (if profile (expand-file-name "~/") root))
+            (let ((codex-sidebar-executable (car command)))
+              (pcase codex-sidebar-terminal-backend
+                ('ghostel (codex-sidebar--start-ghostel (cdr command)))
+                ('vterm (codex-sidebar--start-vterm (cdr command)))
+                (_ (user-error "Unknown Codex terminal backend: %s" codex-sidebar-terminal-backend)))))
           ;; The server may have assigned a real ID while the terminal started.
           (setq-local codex-sidebar-thread-id (codex-sidebar--thread-key thread)
+                      codex-sidebar--relay relay
                       codex-sidebar-project-root root)
           (add-hook 'kill-buffer-hook #'codex-sidebar--forget-terminal nil t)
           (puthash codex-sidebar-thread-id buffer codex-sidebar--terminals)
@@ -2486,6 +2614,7 @@ counts as a repository, and Projectile's ignored projects are respected."
           (codex-sidebar--start-poll)
           (run-hooks 'codex-sidebar-terminal-hook))
       (unless started
+        (codex-sidebar--stop-relay relay)
         (when (buffer-live-p buffer) (kill-buffer buffer))
         (set-window-configuration layout)))))
 
