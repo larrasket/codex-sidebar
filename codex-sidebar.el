@@ -2744,6 +2744,7 @@ Leave the prompt in the composer for review."
 
 (defvar codex-sidebar-terminal-mode-map
   (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "M-k") #'codex-sidebar-search)
     (define-key map (kbd "TAB") #'codex-sidebar-send-tab)
     (define-key map [backtab] #'codex-sidebar-open)
     (define-key map (kbd "<tab>") #'codex-sidebar-send-tab)
@@ -2836,10 +2837,13 @@ Keep Meta keys and terminal-frame escape sequences intact."
       (kbd key) (codex-sidebar--reader-navigation
                  (lookup-key codex-sidebar-terminal-mode-map (kbd key)))))
   (evil-define-minor-mode-key '(normal visual) 'codex-sidebar--reader-source
+    (kbd "M-k") #'codex-sidebar-search
     (kbd "C-d") #'evil-scroll-down (kbd "C-u") #'evil-scroll-up
     (kbd "C-f") #'evil-scroll-page-down (kbd "C-b") #'evil-scroll-page-up)
   ;; Named minor-mode bindings precede terminal passthrough maps regardless
   ;; of whether evil-ghostel was autoloaded before or after the sidebar.
+  (evil-define-minor-mode-key '(normal insert visual) 'codex-sidebar-terminal-mode
+    (kbd "M-k") #'codex-sidebar-search)
   (evil-define-minor-mode-key '(normal insert) 'codex-sidebar-terminal-mode
     (kbd "M-<up>") #'codex-sidebar-previous-message
     (kbd "M-<down>") #'codex-sidebar-next-message
@@ -3170,9 +3174,16 @@ If FRESH, start a new thread."
         (setcar pair (concat (car pair) "  " (gethash "id" (cdr pair))))))
     (if (null candidates)
         (message "No saved Codex threads")
-      (let ((choice (completing-read "Codex thread: " candidates nil t)))
+      (let ((choice (completing-read "Open conversation: " candidates nil t)))
         (when-let* ((thread (cdr (assoc choice candidates))))
-          (codex-sidebar--open-thread thread))))))
+          ;; Keep the reader intact on cancellation.  Confirmed choices
+          ;; should switch tabs in the same panel, even with other splits.
+          (when codex-sidebar--reader-source (codex-sidebar-response-quit))
+          (let ((display-buffer-overriding-action
+                 (if codex-sidebar-terminal-mode
+                     '((display-buffer-same-window))
+                   display-buffer-overriding-action)))
+            (codex-sidebar--open-thread thread)))))))
 
 ;;;###autoload
 (defun codex-sidebar-search (&optional show-ids)
@@ -3283,6 +3294,7 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
   (interactive)
   (with-help-window "*Codex sidebar keys*"
     (princ "Thread navigation\n\n")
+    (princ "M-k         Find a conversation by title, project or SSH host\n")
     (princ "Shift-Tab   Switch between the sidebar and the originating panel\n")
     (princ "M-[ / M-]   Previous / next tab (also C-[ / C-])\n")
     (princ "M-↑ / M-↓   Previous / next message, then scroll with j and k\n")
@@ -3310,6 +3322,7 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
 (defvar codex-sidebar-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map special-mode-map)
+    (define-key map (kbd "M-k") #'codex-sidebar-search)
     (define-key map [backtab] #'codex-sidebar-return-to-panel)
     (define-key map [S-tab] #'codex-sidebar-return-to-panel)
     (define-key map (kbd "RET") #'codex-sidebar-activate)
@@ -3343,6 +3356,7 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
 (with-eval-after-load 'evil
   (evil-set-initial-state 'codex-sidebar-mode 'motion)
   (evil-define-key* 'motion codex-sidebar-mode-map
+    (kbd "M-k") #'codex-sidebar-search
     "j" #'codex-sidebar-next-entry
     "k" #'codex-sidebar-previous-entry
     "h" #'codex-sidebar-parent

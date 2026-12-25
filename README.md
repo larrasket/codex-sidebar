@@ -84,9 +84,12 @@ If you already enable `evil-ghostel-mode`, keep your existing hook.
 ```
 
 Use `SPC o C` to focus the sidebar or hide it when focused. From a thread
-it selects that thread. Use `SPC o /` for the thread picker from any project,
+it selects that thread. Press `M-k` (`⌘K` on Macs with Command mapped to Meta)
+in the sidebar, a terminal or the Org reader. Use `SPC o /` from any project,
 including before you first open the sidebar. The picker uses Emacs completion
-and works with Vertico and Orderless. It shows full IDs only for duplicate
+and works with Vertico and Orderless. Filter by title, project directory or
+connected SSH host. Press `RET` to open the selected conversation or `C-g`
+to cancel without leaving the reader. It shows full IDs only for duplicate
 titles in the same directory. Invoke `codex-sidebar-search` with a prefix
 argument to include every ID.
 
@@ -117,6 +120,7 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 
 | Keys in a thread | Action |
 |---|---|
+| `M-k` | Find and open a conversation in this panel |
 | `Shift-Tab` | Focus the sidebar on this thread, revealing it if needed |
 | `Tab` or `C-c Tab` | Forward Tab to the Codex CLI for completion |
 | `C-[` / `C-]` or `M-[` / `M-]` | Previous / next thread in tab order, in Evil normal or insert state |

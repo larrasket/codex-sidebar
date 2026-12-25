@@ -1016,6 +1016,7 @@
           (should (eq (key-binding (car pair)) (cdr pair))))
         (should (eq (key-binding (kbd "g r")) #'codex-sidebar-refresh))
         (should (eq (key-binding (kbd "/")) #'codex-sidebar-search))
+        (should (eq (key-binding (kbd "M-k")) #'codex-sidebar-search))
         (should (eq (key-binding (kbd "TAB")) #'codex-sidebar-toggle-project))
         (should (eq (key-binding (kbd "RET")) #'codex-sidebar-activate))
         (should (eq (key-binding (kbd "q")) #'quit-window))
@@ -1734,6 +1735,45 @@
    "nextCursor" next "data"
    (list (codex-sidebar-test--object
           "items" (list (codex-sidebar-test--object "type" "agentMessage" "text" text))))))
+
+(ert-deftest codex-sidebar-search-from-terminal-and-reader-keeps-the-panel ()
+  (codex-sidebar-test--with-replies
+    (let* ((panel (selected-window))
+           (profile codex-sidebar-test--remote)
+           (codex-sidebar-remotes (list profile))
+           (codex-sidebar--threads (list (codex-sidebar-test--thread "copy" directory "Local")))
+           (remote (codex-sidebar-test--thread "copy" "/srv/demo" "Remote"))
+           (target (generate-new-buffer " *codex-picker-target*"))
+           (process (make-pipe-process :name "picker-target" :buffer target :noquery t)))
+      (unwind-protect
+          (progn
+            (puthash :remote profile remote)
+            (codex-sidebar--set-history profile (list remote))
+            (puthash (codex-sidebar--thread-key remote) target codex-sidebar--terminals)
+            (should (eq (key-binding (kbd "M-k")) #'codex-sidebar-search))
+            (execute-kbd-macro (kbd "<escape>"))
+            (should (eq (key-binding (kbd "M-k")) #'codex-sidebar-search))
+            (execute-kbd-macro (kbd "M-<up> <escape>"))
+            (should (derived-mode-p 'org-mode))
+            (should (eq (key-binding (kbd "M-k")) #'codex-sidebar-search))
+            (let ((reader (current-buffer)))
+              (cl-letf (((symbol-function 'completing-read)
+                         (lambda (&rest _) (throw 'cancel t))))
+                (should (catch 'cancel (call-interactively (key-binding (kbd "M-k"))) nil)))
+              (should (eq (window-buffer panel) reader))
+              (cl-letf (((symbol-function 'completing-read)
+                         (lambda (_prompt choices _predicate require-match &rest _)
+                           (should require-match)
+                           (should (= 2 (length choices)))
+                           (car (rassq remote choices)))))
+                (execute-kbd-macro (kbd "M-k")))
+              (should-not (buffer-live-p reader)))
+            (should (eq (selected-window) panel))
+            (should (eq (window-buffer panel) target))
+            (should (process-live-p (get-buffer-process buffer)))
+            (codex-sidebar-test--await-input data ""))
+        (delete-process process)
+        (kill-buffer target)))))
 
 (ert-deftest codex-sidebar-reader-opens-every-highlight-even-without-history ()
   (codex-sidebar-test--with-replies
