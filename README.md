@@ -376,9 +376,15 @@ Priority puts requests for input or approval and errors first, then unread
 results, working threads and idle threads. Newer activity wins within each group.
 Recent order uses time alone. The sidebar remembers sorting and folds.
 
+**Needs your input** groups questions and approvals above Pinned, including
+threads in folded projects and SSH hosts. Select a row and press Enter to
+open it. If you scroll past the group, click **↑ Needs your input** at the
+top of the sidebar to jump back. Incoming questions leave your place alone.
+
 | Mark | Meaning |
 |---|---|
-| `!` | Approval, reply or error needing attention |
+| `?` | Question waiting for your answer |
+| `!` | Approval or error needing attention |
 | `◆` | Unread result or a background reply awaiting a visit |
 | `●` | Active work, with the thread's configured model if available |
 | `○` | Idle thread with a running Emacs terminal |
@@ -443,10 +449,17 @@ segment, which is included in Doom's main modeline.
 
 Set `(setq codex-sidebar-notify-function #'codex-sidebar-notify)` to receive
 alerts for completed turns, questions, approval requests and errors in open
-tabs. The sidebar watches Codex status flags and explicit requests, including
-questions that let work continue while you decide. Closing the sidebar
-keeps monitoring running terminals. Questions in ordinary prose arrive as
-part of the completed reply.
+tabs. The sidebar watches status flags, explicit requests and structured
+questions, including questions that let work continue while you decide.
+For questions sent only to the CLI, it checks the queued question count on
+the existing refresh interval (five seconds by default). With Ghostel's
+alternate screen this works even when the tab is hidden. Repeated checks
+of the same queue stay quiet. Open the thread and press `Shift-Tab` when
+the footer offers `⇧← to answer`.
+
+Closing the sidebar keeps monitoring running terminals. The alert never
+includes the question text. Questions in ordinary prose arrive as part of
+the completed reply.
 Press `!` in the sidebar or `C-c !` in a terminal to return to the last tab
 that notified you, even if the tab number has changed.
 

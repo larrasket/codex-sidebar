@@ -52,6 +52,7 @@
 (declare-function ghostel-send-string "ghostel" (string &optional raw))
 (declare-function ghostel-paste-string "ghostel" (string))
 (declare-function ghostel-alt-screen-p "ghostel" ())
+(declare-function ghostel--copy-all-text "ghostel-module" (term))
 (declare-function ghostel-copy-mode "ghostel" (&optional sticky))
 (declare-function ghostel-readonly-exit "ghostel" ())
 (declare-function vterm-send-string "vterm" (string &optional paste-p))
@@ -59,6 +60,7 @@
 (defvar ghostel-buffer-name-function)
 (defvar ghostel-eval-cmds)
 (defvar ghostel-enable-osc52)
+(defvar ghostel--term)
 
 (defgroup codex-sidebar nil "Codex projects and saved threads." :group 'tools)
 (defcustom codex-sidebar-executable "codex" "Codex CLI executable." :type 'string)
@@ -116,6 +118,8 @@ By default, register its Git repository in Projectile's known projects."
 (defface codex-sidebar-project-face '((t :inherit font-lock-keyword-face :weight bold))
   "Project heading face.")
 (defface codex-sidebar-live-face '((t :inherit success)) "Live terminal indicator.")
+(defface codex-sidebar-attention-face '((t :inherit warning :weight bold))
+  "Questions and approvals awaiting a decision.")
 
 (defvar codex-sidebar--process nil)
 (defvar codex-sidebar--ready nil)
@@ -447,6 +451,8 @@ Never share a control socket across different Emacs instances or profiles."
       (codex-sidebar--refresh-usage))
      ((and (not profile) (equal (gethash "method" message-object) "project/changed"))
       (codex-sidebar--fetch-projects))
+     ((equal method "item/completed")
+      (codex-sidebar--observe-question profile (gethash "params" message-object)))
      ((member (gethash "method" message-object)
               '("thread/status/changed" "thread/readState/changed" "thread/settings/updated"))
       (codex-sidebar--update-thread (gethash "method" message-object) (gethash "params" message-object) profile))
@@ -918,6 +924,25 @@ end run"
 (defvar-local codex-sidebar--waiting-requests nil
   "Requests awaiting user action in this terminal, keyed by server request ID.")
 
+(defvar-local codex-sidebar--queued-questions 0
+  "Number of queued questions reported by Codex or its live terminal footer.")
+(defvar-local codex-sidebar--pending-count 0
+  "Number of outstanding requests at the last activity check.")
+
+(defun codex-sidebar--observe-question (profile params)
+  "Observe structured async questions that leave the turn working."
+  (when-let* ((item (codex-sidebar--get params "item"))
+              ((equal (gethash "type" item) "agentMessage"))
+              (questions (gethash "questions" item))
+              (raw (gethash "threadId" params))
+              (buffer (codex-sidebar--live-buffer (codex-sidebar--key profile raw))))
+    ;; The CLI queue supplies the total and reflects answers on the next poll.
+    (with-current-buffer buffer
+      (setq codex-sidebar--queued-questions
+            (max codex-sidebar--queued-questions (length questions))))
+    (codex-sidebar--observe-activity)
+    (codex-sidebar--schedule-render)))
+
 (defun codex-sidebar--observe-request (profile method request-id params)
   "Track questions and approvals in PARAMS, including nonblocking questions."
   (when-let* ((raw (or (codex-sidebar--get params "threadId")
@@ -935,7 +960,18 @@ end run"
                 (assoc-delete-all (gethash "requestId" params) codex-sidebar--waiting-requests))
         (unless (assoc request-id codex-sidebar--waiting-requests)
           (push (cons request-id kind) codex-sidebar--waiting-requests))))
-    (codex-sidebar--observe-activity)))
+    (codex-sidebar--observe-activity)
+    (codex-sidebar--schedule-render)))
+
+(defun codex-sidebar--more-requests-p (state)
+  "Record pending requests in this terminal and report an increase.
+The status flag, request IDs and CLI queue can all describe the same prompt."
+  (let ((count (if (memq state '(input approval))
+                   (max 1 (if (eq state 'input) codex-sidebar--queued-questions 0)
+                        (cl-count state codex-sidebar--waiting-requests :key #'cdr))
+                 0)))
+    (prog1 (> count codex-sidebar--pending-count)
+      (setq codex-sidebar--pending-count count))))
 
 (defun codex-sidebar--observe-activity ()
   "Track server transitions in live terminals, including polling updates."
@@ -945,19 +981,22 @@ end run"
         (when-let* ((id (codex-sidebar--thread-key thread))
                     (buffer (codex-sidebar--live-buffer id)))
           (let* ((before (gethash id codex-sidebar--activities))
-                 (after (or (cdar (buffer-local-value 'codex-sidebar--waiting-requests buffer))
-                            (codex-sidebar--activity thread)))
+                 (after (codex-sidebar--activity thread))
+                 (more (with-current-buffer buffer (codex-sidebar--more-requests-p after)))
                  (event (cond ((memq after '(approval input error)) after)
                               ((and (eq before 'working) (memq after '(idle unread)))
                                'completed))))
             (when (and (eq after 'working) (memq before '(idle unread error)))
               (with-current-buffer buffer (setq codex-sidebar--turn-start (float-time))))
             (puthash id after states)
+            (when (or more (and (not (eq before after))
+                                (memq after '(approval input))))
+              (setq codex-sidebar--collapsed (delq 'attention codex-sidebar--collapsed)))
             (when (and (eq event 'completed) (not (eq buffer (window-buffer (selected-window)))))
               (with-current-buffer buffer
                 (unless codex-sidebar--unseen-since
                   (setq codex-sidebar--unseen-since (float-time)))))
-            (when (and codex-sidebar-notify-function event (not (eq before after))
+            (when (and codex-sidebar-notify-function event (or more (not (eq before after)))
                        (or before (memq event '(input approval))))
               (condition-case err
                   (funcall codex-sidebar-notify-function event buffer)
@@ -977,7 +1016,9 @@ end run"
                (result (codex-sidebar--get (gethash "turn" params) "status")))
            (when (equal result "interrupted") (remhash id codex-sidebar--activities))
            (when-let* ((buffer (codex-sidebar--live-buffer id)))
-             (with-current-buffer buffer (setq codex-sidebar--waiting-requests nil)))
+             (with-current-buffer buffer
+               (setq codex-sidebar--waiting-requests nil
+                     codex-sidebar--queued-questions 0)))
            (puthash "type" (cond ((equal method "turn/started") "active")
                                  ((equal result "failed") "systemError")
                                  (t "idle"))
@@ -1207,6 +1248,8 @@ FORCE bypasses the cache.  Never connect or send a thread ID for this read."
 
 (defun codex-sidebar--poll ()
   "Refresh visible history and hosts with open terminals being monitored."
+  (when (> codex-sidebar-refresh-interval 0)
+    (codex-sidebar--poll-questions))
   (when (and (not (active-minibuffer-window)) (> codex-sidebar-refresh-interval 0))
     (let ((visible (and (get-buffer "*Codex*") (get-buffer-window "*Codex*" 'visible)))
           (watched (mapcar (lambda (buf) (car-safe (buffer-local-value 'codex-sidebar-thread-id buf)))
@@ -1374,15 +1417,18 @@ Keep the current view on error."
                          'help-echo (or (plist-get entry :help) (plist-get entry :root) text)))))
 
 (defun codex-sidebar--activity (thread)
-  "Distinguish the server's active turn from an open terminal."
-  (let* ((status (gethash "status" thread))
+  "Return the same activity for badges, priority sorting and notifications."
+  (let* ((buffer (codex-sidebar--live-buffer (codex-sidebar--thread-key thread)))
+         (status (gethash "status" thread))
          (flags (codex-sidebar--get status "activeFlags")))
-    (pcase (codex-sidebar--get status "type")
-      ("active" (cond ((member "waitingOnApproval" flags) 'approval)
-                      ((member "waitingOnUserInput" flags) 'input)
-                      (t 'working)))
-      ("systemError" 'error)
-      (_ (if (codex-sidebar--unread-time thread) 'unread 'idle)))))
+    (or (and buffer (cdar (buffer-local-value 'codex-sidebar--waiting-requests buffer)))
+        (and buffer (> (buffer-local-value 'codex-sidebar--queued-questions buffer) 0) 'input)
+        (pcase (codex-sidebar--get status "type")
+          ("active" (cond ((member "waitingOnApproval" flags) 'approval)
+                          ((member "waitingOnUserInput" flags) 'input)
+                          (t 'working)))
+          ("systemError" 'error)
+          (_ (if (codex-sidebar--unread-time thread) 'unread 'idle))))))
 
 (defun codex-sidebar--priority (thread)
   (if (eq codex-sidebar--sort 'recent) 0
@@ -1432,20 +1478,22 @@ Keep the current view on error."
          (state (codex-sidebar--activity thread))
          (live (codex-sidebar--live-buffer id))
          (face (pcase state
-                 ((or 'approval 'input) 'warning) ('error 'error)
+                 ((or 'approval 'input) 'codex-sidebar-attention-face) ('error 'error)
                  ('working 'codex-sidebar-live-face) ('unread 'font-lock-keyword-face)
                  (_ (if live 'font-lock-function-name-face 'shadow))))
          (icon (pcase state
-                 ((or 'approval 'input 'error) "!") ('working "●") ('unread "◆")
+                 ('input "?") ((or 'approval 'error) "!") ('working "●") ('unread "◆")
                  (_ (if live "○" "·"))))
          (badge (pcase state
-                  ('approval "Approval") ('input "Reply") ('error "Error")
+                  ('approval "Approval") ('input "Needs input") ('error "Error")
                   ('working (or model "Working")) (_ (codex-sidebar--time-label thread)))))
     (codex-sidebar--row
      (codex-sidebar--columns
       (concat (if (symbolp group) "  " "    ") (propertize icon 'face face) " "
+              (when (and (eq group 'attention) (gethash :remote thread))
+                (concat (car (gethash :remote thread)) " / "))
               (if (and (gethash :remote thread) (codex-sidebar--pinned-p thread)) "★ " "")
-              (if (eq state 'unread) (propertize title 'face 'bold) title))
+              (if (memq state '(input approval unread)) (propertize title 'face 'bold) title))
       (propertize badge 'face face))
      (list :kind 'thread :group group :id id :thread thread :root root :remote (gethash :remote thread)
            :help (string-join (delq nil (list title root model (symbol-name state)
@@ -1497,7 +1545,8 @@ Keep the current view on error."
     (codex-sidebar--row
      (codex-sidebar--columns (concat (if open "▾ " "▸ ") title)
                              (propertize (number-to-string count) 'face 'shadow))
-     (list :kind 'section :id id :help "Click or press TAB to fold or expand") 'bold)
+     (list :kind 'section :id id :help "Click or press TAB to fold or expand")
+     (if (eq id 'attention) 'codex-sidebar-attention-face 'bold))
     open))
 
 (defun codex-sidebar--project-rows (project threads)
@@ -1552,19 +1601,55 @@ Keep the current view on error."
     (delete-process process)
     (codex-sidebar--render)))
 
+(defvar-local codex-sidebar--attention-end nil)
+(defvar-local codex-sidebar--attention-header nil)
+;; Preserve the clickable keymap when Emacs formats this trusted string.
+(put 'codex-sidebar--attention-header 'risky-local-variable t)
+
+(defun codex-sidebar-show-waiting ()
+  "Reveal the first row awaiting input in the sidebar."
+  (interactive)
+  (unless (and (derived-mode-p 'codex-sidebar-mode) codex-sidebar--attention-end)
+    (user-error "No waiting threads in this buffer"))
+  (when (memq 'attention codex-sidebar--collapsed)
+    (setq codex-sidebar--collapsed (delq 'attention codex-sidebar--collapsed))
+    (codex-sidebar--render))
+  (when (codex-sidebar--goto-row 'thread :group 'attention)
+    (set-window-start nil (point-min))))
+
+(defvar codex-sidebar--attention-map
+  (define-keymap
+   "<header-line> <mouse-1>"
+   (lambda (event)
+     (interactive "e")
+     (select-window (posn-window (event-start event)))
+     (codex-sidebar-show-waiting))))
+
+(defun codex-sidebar--update-attention-header (&optional _window _start)
+  "Keep a link to pending requests visible when scrolled past them."
+  (when (memq header-line-format '(nil codex-sidebar--attention-header))
+    (setq-local header-line-format
+                (and codex-sidebar--attention-end
+                     (seq-some (lambda (win) (>= (window-start win) codex-sidebar--attention-end))
+                               (get-buffer-window-list (current-buffer) nil t))
+                     'codex-sidebar--attention-header))))
+
 (defun codex-sidebar--contents (projects)
   (let* ((threads (codex-sidebar--sorted-threads))
          (pinned (seq-filter #'codex-sidebar--pinned-p threads))
          (recent (seq-remove #'codex-sidebar--pinned-p threads))
-         (working (cl-count 'working threads :key #'codex-sidebar--activity))
-         (waiting (cl-count-if (lambda (th) (memq (codex-sidebar--activity th) '(approval input))) threads))
+         (all (codex-sidebar--all-threads))
+         (working (cl-count 'working all :key #'codex-sidebar--activity))
+         (waiting (seq-filter (lambda (th) (memq (codex-sidebar--activity th) '(approval input))) all))
          (groups (make-hash-table :test #'equal)))
     (dolist (thread threads)
       (when-let* ((p (codex-sidebar--project-for thread projects)))
         (push thread (gethash (plist-get p :root) groups))))
     (insert (codex-sidebar--columns
              (propertize codex-sidebar--status 'face 'bold)
-             (propertize (format "%d working  %d waiting" working waiting) 'face 'shadow))
+             (concat (propertize (format "%d working  " working) 'face 'shadow)
+                     (propertize (format "%d waiting" (length waiting))
+                                 'face (if waiting 'codex-sidebar-attention-face 'shadow))))
             "\n")
     (codex-sidebar--row
      (codex-sidebar--columns "+ New thread" (propertize "n" 'face 'shadow)) '(:kind compose))
@@ -1574,6 +1659,20 @@ Keep the current view on error."
      (codex-sidebar--columns (concat "  Sort by " (if (eq codex-sidebar--sort 'priority) "priority" "recency"))
                              (propertize "s" 'face 'shadow))
      '(:kind sort))
+    (if waiting
+        (progn
+          (insert "\n")
+          (when (codex-sidebar--section 'attention "Needs your input" (length waiting))
+            (dolist (thread waiting) (codex-sidebar--thread-row thread 'attention)))
+          (setq codex-sidebar--attention-end (point)
+                codex-sidebar--attention-header
+                (propertize (format " ↑ Needs your input (%d) " (length waiting))
+                            'face 'codex-sidebar-attention-face 'mouse-face 'highlight
+                            'local-map codex-sidebar--attention-map
+                            'help-echo "Show waiting threads"))
+          (add-hook 'window-scroll-functions #'codex-sidebar--update-attention-header nil t))
+      (setq codex-sidebar--attention-end nil codex-sidebar--attention-header nil)
+      (remove-hook 'window-scroll-functions #'codex-sidebar--update-attention-header t))
     (when pinned
       (insert "\n")
       (when (codex-sidebar--section 'pinned "Pinned" (length pinned))
@@ -1652,7 +1751,8 @@ Keep the current view on error."
         ;; Erasing resets every window's point marker.  Buffer point alone
         ;; cannot represent a sidebar scrolled while another pane has focus.
         (mapc #'codex-sidebar--restore-view windows)
-        (codex-sidebar--restore-view view)))))
+        (codex-sidebar--restore-view view)
+        (codex-sidebar--update-attention-header)))))
 
 (defun codex-sidebar--show ()
   (let ((buffer (get-buffer-create "*Codex*"))
@@ -3238,16 +3338,60 @@ Leave the prompt in the composer for review."
   (interactive)
   (codex-sidebar--terminal-input "\t"))
 
-(defun codex-sidebar--queued-question-p ()
-  "Whether the terminal footer advertises Shift-Left for queued questions."
+(defun codex-sidebar--queued-question-count (&optional previous)
+  "Count questions at the Shift-Left hint, keeping PREVIOUS while browsing."
   (save-excursion
     (save-match-data
       (goto-char (point-max))
       (forward-line -20)
-      (re-search-forward
-       (rx line-start (* blank) "?" (+ blank) (+ digit) " question" (? "s") (* blank) "\n"
-           (* blank) "⇧←" (+ blank) "to answer" (* blank) line-end)
-       nil t))))
+      (if (re-search-forward
+           (rx line-start (* blank) "?" (+ blank) (group (+ digit)) " question" (? "s") (* blank) "\n"
+               (* blank) "⇧←" (+ blank) "to answer" (* blank) line-end)
+           nil t)
+          (string-to-number (match-string-no-properties 1))
+        ;; Opening the picker or scrolling up can hide the whole composer.
+        ;; A normal prompt without the answer hint means the queue cleared.
+        (if (and previous (> previous 0)
+                 (or (not (re-search-forward "^›\\(?:[ \t]\\|$\\)" nil t))
+                     (codex-sidebar--away-from-bottom-p)))
+            previous
+          0)))))
+
+(defun codex-sidebar--queued-question-p ()
+  "Whether the displayed terminal offers Shift-Left for queued questions."
+  (> (codex-sidebar--queued-question-count) 0))
+
+(defun codex-sidebar--terminal-questions ()
+  "Read the live question count without redrawing or focusing this terminal."
+  (cond
+   ;; Ghostel defers rendering hidden tabs.  Only read the native grid on
+   ;; the alternate screen, where it cannot include unbounded scrollback.
+   ((and (bound-and-true-p ghostel--term) (fboundp 'ghostel--copy-all-text)
+         (ghostel-alt-screen-p))
+    (let ((screen (ignore-errors (ghostel--copy-all-text ghostel--term)))
+          (previous codex-sidebar--queued-questions))
+      (cond ((null screen) codex-sidebar--queued-questions)
+            ((or (> previous 0) (string-match-p "⇧←" screen))
+             (with-temp-buffer (insert screen) (codex-sidebar--queued-question-count previous)))
+            (t 0))))
+   ((codex-sidebar--copying-p) codex-sidebar--queued-questions)
+   (t (codex-sidebar--queued-question-count codex-sidebar--queued-questions))))
+
+(defun codex-sidebar--poll-questions ()
+  "Detect questions delivered only to the CLI, even while a turn continues."
+  (let (changed)
+    (maphash
+     (lambda (id buffer)
+       (when (codex-sidebar--live-buffer id)
+         (with-current-buffer buffer
+           (let ((count (codex-sidebar--terminal-questions)))
+             (unless (= count codex-sidebar--queued-questions)
+               (setq codex-sidebar--queued-questions count
+                     changed t))))))
+     codex-sidebar--terminals)
+    (when changed
+      (codex-sidebar--observe-activity)
+      (codex-sidebar--schedule-render))))
 
 (defun codex-sidebar-send-backtab ()
   "Open a queued question when prompted, otherwise send Shift-Tab."
