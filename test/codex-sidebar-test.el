@@ -384,6 +384,107 @@
             (should (= (line-number-at-pos (window-start)) start-line))
             (should (equal "thread-6" (plist-get (codex-sidebar--entry) :id)))))))))
 
+(defmacro codex-sidebar-test--with-long-sidebar (&rest body)
+  "Display a local sidebar with enough rows for several pages."
+  (declare (indent 0))
+  `(codex-sidebar-test--isolated
+     (save-window-excursion
+       (let* ((codex-sidebar-recent-count 120)
+              (codex-sidebar--threads
+               (cl-loop for i from 1 to 120 collect
+                        (codex-sidebar-test--thread (number-to-string i) directory
+                                                    (format "Thread %d" i))))
+              (origin (selected-window))
+              (side (progn (codex-sidebar--show) (selected-window))))
+         (codex-sidebar-first-entry)
+         ,@body))))
+
+(ert-deftest codex-sidebar-browse-wheel-preserves-background-window-on-refresh ()
+  (require 'mwheel)
+  (codex-sidebar-test--with-long-sidebar
+    (let ((mouse-wheel-scroll-amount '(2))
+          (mouse-wheel-progressive-speed nil)
+          (mouse-wheel-follow-mouse t)
+          (origin-point (window-point origin)))
+      (select-window origin)
+      (dotimes (_ 4)
+        (let ((old-start (window-start side)))
+          (mwheel-scroll (list 'wheel-down (list side 5 '(2 . 1) 200) 1 3))
+          (should (> (window-start side) old-start))
+          (let ((start (window-start side)) (pos (window-point side)))
+            (codex-sidebar--render)
+            (should (eq (selected-window) origin))
+            (should (= origin-point (window-point origin)))
+            (should (= start (window-start side)))
+            (should (= pos (window-point side)))
+            (should (>= pos start)))))
+      (let ((start (window-start side)))
+        (mwheel-scroll (list 'wheel-up (list side 5 '(2 . 1) 200) 1 1))
+        (should (< (window-start side) start))))))
+
+(ert-deftest codex-sidebar-browse-track-each-window-across-reordering ()
+  (codex-sidebar-test--with-long-sidebar
+    (let ((buf (current-buffer)))
+      (set-window-buffer origin buf)
+      (codex-sidebar--goto-row 'thread :id "32")
+      (set-window-point origin (point))
+      (set-window-start origin (line-beginning-position -2) t)
+      (codex-sidebar--goto-row 'thread :id "81")
+      (set-window-start side (line-beginning-position -4) t)
+      (puthash "updatedAt" 100 (nth 50 codex-sidebar--threads))
+      (codex-sidebar--render)
+      (dolist (case (list (list origin "32" 3) (list side "81" 5)))
+        (pcase-let ((`(,window ,id ,offset) case))
+          (let ((pos (window-point window)))
+            (should (equal id (plist-get (get-text-property pos 'codex-sidebar-entry) :id)))
+            (should (= offset (- (line-number-at-pos pos)
+                                 (line-number-at-pos (window-start window)))))))))))
+
+(ert-deftest codex-sidebar-browse-older-recents-inline-without-skipping-new-rows ()
+  (codex-sidebar-test--with-long-sidebar
+    (let ((codex-sidebar-recent-count 4))
+      (codex-sidebar--render)
+      (should (codex-sidebar--goto-row 'more :group 'recents))
+      (let ((line (line-number-at-pos)))
+        (codex-sidebar-toggle-project)
+        (should (= (line-number-at-pos) line))
+        (should (equal (plist-get (codex-sidebar--entry) :id) "5"))
+        (should (codex-sidebar--goto-row 'thread :id "120"))
+        (codex-sidebar-next-entry 1)
+        (codex-sidebar-activate)
+        (should (= (line-number-at-pos) line))
+        (should (eq (plist-get (codex-sidebar--entry) :kind) 'more))
+        (should-not (codex-sidebar--goto-row 'thread :id "120"))))))
+
+(ert-deftest codex-sidebar-browse-evil-pages-and-arrows-stay-on-actions ()
+  (skip-unless (require 'evil nil t))
+  (codex-sidebar-test--with-long-sidebar
+    (evil-local-mode 1)
+    (evil-initialize-state)
+    (let ((before (line-number-at-pos)))
+      (execute-kbd-macro (kbd "<down> <down> <down>"))
+      (should (eq (plist-get (codex-sidebar--entry) :id) 'recents))
+      (execute-kbd-macro (kbd "<up> <up> <up>"))
+      (should (= before (line-number-at-pos))))
+    (codex-sidebar--goto-row 'thread :id "10")
+    (set-window-start side (line-beginning-position -2) t)
+    (let ((start (window-start side)) (pos (point)))
+      (dolist (pair '(("C-e" "C-y") ("C-d" "C-u") ("C-f" "C-b") ("<next>" "<prior>")))
+        (execute-kbd-macro (kbd (car pair)))
+        (should (> (window-start side) start))
+        (should (codex-sidebar--entry))
+        (execute-kbd-macro (kbd (cadr pair)))
+        (should (= (window-start side) start))
+        (should (= pos (point)))))
+    (execute-kbd-macro (kbd "g g C-u C-b"))
+    (should (eq (plist-get (codex-sidebar--entry) :kind) 'compose))
+    (execute-kbd-macro (kbd "} }"))
+    (should (eq (plist-get (codex-sidebar--entry) :id) 'projects))
+    (execute-kbd-macro (kbd "{"))
+    (should (eq (plist-get (codex-sidebar--entry) :id) 'recents))
+    (execute-kbd-macro (kbd "G C-d C-f"))
+    (should (eq (plist-get (codex-sidebar--entry) :kind) 'project))))
+
 (ert-deftest codex-sidebar-refresh-preserves-heading-position ()
   (codex-sidebar-test--isolated
     (with-current-buffer (get-buffer-create "*Codex*")
@@ -635,7 +736,8 @@
            buffer)
       (make-directory root)
       (with-temp-file codex-sidebar-executable
-        (insert "#!/bin/sh\nprintf '%s\\n' \"$@\" > argv\n"
+        ;; Publish the arguments only once the writer has closed the file.
+        (insert "#!/bin/sh\nprintf '%s\\n' \"$@\" > argv.tmp && mv argv.tmp argv\n"
                 "for i in 1 2 3 4 5; do test -f release && break; sleep 1; done\n"))
       (set-file-modes codex-sidebar-executable #o700)
       (save-window-excursion

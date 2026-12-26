@@ -329,15 +329,19 @@ the sidebar and leave your leader keys available.
 | Key | Action |
 |---|---|
 | Enter / click | Open a thread, toggle a group or activate the selected action |
-| TAB | Fold or expand a section or project |
+| TAB | Fold or expand a section or project, or activate Show more / Show less |
 | F18 or mapped Caps Lock | Return to the originating panel without closing the sidebar |
 | Ctrl+Tab | Open the oldest unread thread, including folded groups |
 | n | Start in the highlighted project, or choose one from elsewhere |
 | P | Choose a project or open a local folder |
 | s | Toggle priority and recent order |
-| `j` / `k` (Evil) | Next / previous selectable row, skipping headings and help |
+| ↓ / ↑ or `j` / `k` (Evil) | Next / previous selectable row, skipping separators and help |
+| `C-e` / `C-y` (Evil) | Scroll down / up one line |
+| `C-d` / `C-u` (Evil) | Move down / up half a page |
+| Page Down / Page Up or `C-f` / `C-b` (Evil) | Move down / up a page with two rows of overlap |
+| `}` / `{` | Jump to the next / previous section, even when folded |
 | `h` / `l` (Evil) | Go to parent or fold / expand or open |
-| `gg` / `G` (Evil) | First / last selectable row |
+| Home / End or `gg` / `G` (Evil) | First / last selectable row |
 | `gr` (Evil) or `g` (plain Emacs) | Refresh history / reconnect after an error |
 | / | Search saved threads using Emacs completion |
 | p | Pin or unpin in the server's Pinned section |
@@ -348,6 +352,15 @@ the sidebar and leave your leader keys available.
 | ! | Jump to the most recent notifying tab |
 | ? | Show sidebar keys |
 | q | Hide sidebar |
+
+Scroll over the sidebar with the wheel or trackpad while typing in another
+window. With Emacs's usual `mouse-wheel-follow-mouse` setting, the sidebar
+keeps its place across refreshes without taking focus.
+
+Recents starts with 12 threads by default. Click **Show more** or press
+Enter on that row to browse the remaining loaded threads in place. Point
+lands on the first newly revealed thread. Use `}` to jump straight to
+Projects, or **Show less** to return to the shorter list.
 
 `Ctrl+Tab` searches loaded history, including connected SSH hosts and
 folded sections. It skips the current thread and unavailable sessions.

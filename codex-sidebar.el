@@ -142,6 +142,7 @@ By default, register its Git repository in Projectile's known projects."
 (defvar codex-sidebar--render-timer nil)
 (defvar codex-sidebar--last-refresh 0)
 (defvar-local codex-sidebar--full-projects nil)
+(defvar-local codex-sidebar--all-recents nil)
 (defvar-local codex-sidebar--reveal-id nil)
 (defvar-local codex-sidebar-thread-id nil)
 (defvar-local codex-sidebar-project-root nil)
@@ -1579,14 +1580,19 @@ Keep the current view on error."
         (dolist (thread pinned) (codex-sidebar--thread-row thread 'pinned))))
     (insert "\n")
     (when (codex-sidebar--section 'recents "Recents" (length recent))
-      (let* ((shown (seq-take recent codex-sidebar-recent-count))
+      (let* ((shown (if codex-sidebar--all-recents recent
+                      (seq-take recent codex-sidebar-recent-count)))
              (reveal (and codex-sidebar--reveal-id
                           (cl-find codex-sidebar--reveal-id recent :test #'equal
                                    :key (lambda (th) (gethash "id" th))))))
         (when (and reveal (not (memq reveal shown))) (push reveal shown))
-        (dolist (thread shown) (codex-sidebar--thread-row thread 'recents)))
-      (when (> (length recent) codex-sidebar-recent-count)
-        (codex-sidebar--row "  View all threads…" '(:kind search :group recents) 'shadow)))
+        (dolist (thread shown) (codex-sidebar--thread-row thread 'recents))
+        (when (and (> (length recent) codex-sidebar-recent-count)
+                   (or codex-sidebar--all-recents (< (length shown) (length recent))))
+          (codex-sidebar--row
+           (if codex-sidebar--all-recents "  Show less"
+             (format "  Show %d more…" (- (length recent) (length shown))))
+           '(:kind more :group recents) 'shadow))))
     (insert "\n")
     (when (codex-sidebar--section 'projects "Projects" (length projects))
       (codex-sidebar--row (codex-sidebar--columns "  + Open project…" (propertize "P" 'face 'shadow))
@@ -1602,42 +1608,51 @@ Keep the current view on error."
     (insert-text-button "? help" 'follow-link t 'action (lambda (_) (codex-sidebar-help)))
     (insert "\n")))
 
+(defun codex-sidebar--save-view (&optional window)
+  "Remember the selected entry and its screen row in WINDOW or this buffer."
+  (save-excursion
+    (when window (goto-char (window-point window)))
+    (let ((line (line-number-at-pos)) (entry (codex-sidebar--entry)))
+      (list window (and entry (codex-sidebar--entry-key entry)) line (current-column)
+            (and window (- (line-number-at-pos (window-start window)) line))
+            (and window (window-vscroll window t))))))
+
+(defun codex-sidebar--restore-view (view)
+  "Restore VIEW after replacing the sidebar text, even in a background window."
+  (pcase-let ((`(,window ,key ,line ,column ,offset ,pixels) view))
+    (goto-char (point-min))
+    (forward-line (1- line))
+    ;; Most refreshes only change badges.  Search only when the row moved.
+    ;; Keys include the group to distinguish Recents from project copies.
+    (when (and key (not (equal key (codex-sidebar--entry-key (codex-sidebar--entry)))))
+      (let ((fallback (point)))
+        (goto-char (point-min))
+        (while (and (not (eobp))
+                    (not (equal key (codex-sidebar--entry-key (codex-sidebar--entry)))))
+          (forward-line 1))
+        (when (eobp) (goto-char fallback))))
+    (move-to-column column)
+    (when window
+      (set-window-point window (point))
+      (forward-line offset)
+      (set-window-start window (line-beginning-position) t)
+      (when (> pixels 0) (set-window-vscroll window pixels t)))))
+
 (defun codex-sidebar--render ()
   (when-let* ((buffer (get-buffer "*Codex*")))
     (with-current-buffer buffer
       (let* ((inhibit-read-only t)
              (codex-sidebar--directory-cache (make-hash-table :test #'equal))
              (projects (codex-sidebar--all-projects t))
-             (old-entry (codex-sidebar--entry))
-             (old-key (and old-entry (codex-sidebar--entry-key old-entry)))
-             (old-line (line-number-at-pos))
-             (old-column (current-column))
-             (windows (mapcar (lambda (window)
-                                (cons window (- (line-number-at-pos (window-start window))
-                                                old-line)))
-                              (get-buffer-window-list buffer nil t)))
-             (position nil)
-             (distance nil))
+             (view (codex-sidebar--save-view))
+             (windows (mapcar #'codex-sidebar--save-view
+                              (get-buffer-window-list buffer nil t))))
         (erase-buffer)
         (codex-sidebar--contents projects)
-        (goto-char (point-min))
-        (while (not (eobp))
-          ;; A thread can occur in both Recent threads and an expanded project.
-          ;; Restore the closest occurrence instead of always the first one.
-          (when (and old-key
-                     (equal old-key (codex-sidebar--entry-key (codex-sidebar--entry))))
-            (let ((candidate-distance (abs (- (line-number-at-pos) old-line))))
-              (when (or (null distance) (< candidate-distance distance))
-                (setq position (point) distance candidate-distance))))
-          (forward-line 1))
-        (goto-char (point-min))
-        (if position (goto-char position) (forward-line (1- old-line)))
-        (move-to-column old-column)
-        (dolist (saved windows)
-          (let ((start (save-excursion
-                         (forward-line (cdr saved))
-                         (line-beginning-position))))
-            (set-window-start (car saved) start t)))))))
+        ;; Erasing resets every window's point marker.  Buffer point alone
+        ;; cannot represent a sidebar scrolled while another pane has focus.
+        (mapc #'codex-sidebar--restore-view windows)
+        (codex-sidebar--restore-view view)))))
 
 (defun codex-sidebar--show ()
   (let ((buffer (get-buffer-create "*Codex*"))
@@ -1674,17 +1689,22 @@ Keep the current view on error."
                    (forward-line 1))))))
     (when pos (goto-char pos))))
 
-(defun codex-sidebar-next-entry (count)
-  "Move COUNT actionable rows forward, skipping headings and help."
-  (interactive "p")
+(defun codex-sidebar--move-by-entry (count &optional kind)
+  "Move COUNT selectable rows forward, optionally limited to KIND."
   (let ((step (if (< count 0) -1 1))
         (left (abs count))
         (target (point)))
     (while (and (> left 0) (= (forward-line step) 0))
-      (when (codex-sidebar--entry)
+      (when-let* ((entry (codex-sidebar--entry))
+                  ((or (not kind) (eq kind (plist-get entry :kind)))))
         (setq target (point))
         (cl-decf left)))
     (goto-char target)))
+
+(defun codex-sidebar-next-entry (count)
+  "Move COUNT selectable rows forward, skipping separators and help."
+  (interactive "p")
+  (codex-sidebar--move-by-entry count))
 
 (defun codex-sidebar-previous-entry (count)
   "Move COUNT actionable rows backward."
@@ -1702,6 +1722,72 @@ Keep the current view on error."
   (interactive)
   (goto-char (point-max))
   (codex-sidebar-previous-entry 1))
+
+(defun codex-sidebar-next-section (count)
+  "Jump COUNT section headings forward without opening folded groups."
+  (interactive "p")
+  (codex-sidebar--move-by-entry count 'section))
+
+(defun codex-sidebar-previous-section (count)
+  "Jump COUNT section headings backward."
+  (interactive "p")
+  (codex-sidebar-next-section (- count)))
+
+(defun codex-sidebar--scroll-list (lines &optional move)
+  "Scroll the single-line sidebar by LINES, moving point with it for MOVE.
+Wheel events can arrive before redisplay.  Use the explicit window start
+for each step, keeping the cursor on a visible action whenever possible."
+  (let* ((height (max 1 (window-body-height)))
+         (limit (save-excursion (goto-char (point-max)) (forward-line (- height)) (point)))
+         (start (save-excursion (goto-char (window-start)) (forward-line lines)
+                                (min (point) limit))))
+    (when move
+      (forward-line lines)
+      ;; A preceding gg or G might not have been redisplayed yet.
+      (setq start (min limit (line-beginning-position)
+                       (max start (line-beginning-position (- 2 height))))))
+    (let ((end (save-excursion (goto-char start) (line-beginning-position height))))
+      (cond ((< (point) start) (goto-char start))
+            ((> (line-beginning-position) end) (goto-char end)))
+      (unless (codex-sidebar--entry)
+        (let ((step (if (or (= (point) start) (and (< (point) end) (> lines 0))) 1 -1))
+              (from (point)))
+          (codex-sidebar-next-entry step)
+          (unless (and (<= start (point) end) (codex-sidebar--entry))
+            (goto-char from)
+            (codex-sidebar-next-entry (- step))
+            (unless (<= start (point) end) (goto-char from))))))
+    (set-window-start nil start t)))
+
+(defun codex-sidebar-list-scroll-down (&optional count)
+  "Scroll down COUNT rows, stopping at the end of the list."
+  (interactive "p")
+  (codex-sidebar--scroll-list (or count (window-body-height))))
+
+(defun codex-sidebar-list-scroll-up (&optional count)
+  "Scroll up COUNT rows, stopping at the top of the list."
+  (interactive "p")
+  (codex-sidebar--scroll-list (- (or count (window-body-height)))))
+
+(defun codex-sidebar-list-page-down (count)
+  "Move COUNT pages down with a two-row overlap."
+  (interactive "p")
+  (codex-sidebar--scroll-list (* count (max 1 (- (window-body-height) 2))) t))
+
+(defun codex-sidebar-list-page-up (count)
+  "Move COUNT pages up."
+  (interactive "p")
+  (codex-sidebar-list-page-down (- count)))
+
+(defun codex-sidebar-list-half-down (count)
+  "Move COUNT half pages down."
+  (interactive "p")
+  (codex-sidebar--scroll-list (* count (max 1 (/ (window-body-height) 2))) t))
+
+(defun codex-sidebar-list-half-up (count)
+  "Move COUNT half pages up."
+  (interactive "p")
+  (codex-sidebar-list-half-down (- count)))
 
 (defun codex-sidebar-parent ()
   "Fold this group or move to the parent of the current row."
@@ -1869,11 +1955,17 @@ Keep the current view on error."
       ('search (codex-sidebar-search))
       ('sort (codex-sidebar-toggle-sort))
       ('more
-       (let ((root (plist-get entry :root)))
-         (if (member root codex-sidebar--full-projects)
-             (setq codex-sidebar--full-projects (delete root codex-sidebar--full-projects))
-           (push root codex-sidebar--full-projects))
-         (codex-sidebar--render)))
+       (let* ((root (plist-get entry :root))
+              (full (if root (member root codex-sidebar--full-projects)
+                      codex-sidebar--all-recents)))
+         (cond ((not root) (setq codex-sidebar--all-recents (not full)))
+               (full (setq codex-sidebar--full-projects (delete root codex-sidebar--full-projects)))
+               (t (push root codex-sidebar--full-projects)))
+         ;; Anchor on the preceding row so we land on the first new thread,
+         ;; even when "Show less" is hundreds of entries further down.
+         (unless full (forward-line -1))
+         (codex-sidebar--render)
+         (unless full (codex-sidebar-next-entry 1))))
       ((or 'project 'section) (codex-sidebar-toggle-project)))))
 
 (defun codex-sidebar-toggle-project ()
@@ -1884,6 +1976,7 @@ Keep the current view on error."
          (id (plist-get entry :id))
          (root (plist-get entry :root)))
     (pcase kind
+      ('more (codex-sidebar-activate))
       ('remote
        (let ((state (codex-sidebar--ssh-state id)))
          (setf (codex-sidebar--ssh-expanded state) (not (codex-sidebar--ssh-expanded state)))))
@@ -3785,7 +3878,12 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (princ "C-c ← / →   Back / forward through visited thread tabs\n")
     (princ "! / C-c !   Last notification from sidebar / terminal\n")
     (princ "C-c w or ×  Close a terminal tab, keeping the saved thread\n")
-    (princ "Tab         Fold or expand here, send Tab inside the terminal\n")
+    (princ "Sidebar browsing\n\n")
+    (princ "↑ / ↓       Previous / next row (also k / j in Evil)\n")
+    (princ "{ / }       Previous / next section\n")
+    (princ "PgUp/PgDn   Previous / next page (also C-b / C-f in Evil)\n")
+    (princ "C-u / C-d   Half page up / down in Evil, C-y / C-e for one line\n")
+    (princ "Tab         Fold or expand, including Show more in Recents and projects\n")
     (princ "Enter       Open or expand the selected row\n")
     (princ "n / P       New thread / choose a local project\n")
     (princ "/           Search\ns           Change sort order\n")
@@ -3823,8 +3921,25 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (define-key map [mouse-1] (lambda (event) (interactive "e") (mouse-set-point event) (codex-sidebar-activate)))
     map))
 
+(defconst codex-sidebar--list-bindings
+  (list [down] #'codex-sidebar-next-entry [up] #'codex-sidebar-previous-entry
+        [next] #'codex-sidebar-list-page-down [prior] #'codex-sidebar-list-page-up
+        [home] #'codex-sidebar-first-entry [end] #'codex-sidebar-last-entry
+        "}" #'codex-sidebar-next-section "{" #'codex-sidebar-previous-section))
+
+(cl-loop for (key command) on codex-sidebar--list-bindings by #'cddr
+         do (define-key codex-sidebar-mode-map key command))
+
+(defun codex-sidebar--setup-list-scrolling ()
+  "Use sidebar row scrolling with the user's native mouse wheel settings."
+  (setq-local scroll-conservatively 101
+              scroll-margin 0
+              mwheel-scroll-up-function #'codex-sidebar-list-scroll-down
+              mwheel-scroll-down-function #'codex-sidebar-list-scroll-up))
+
 (define-derived-mode codex-sidebar-mode special-mode "Codex"
   "Navigate pinned and recent threads and browse Codex projects."
+  (codex-sidebar--setup-list-scrolling)
   (setq-local truncate-lines t cursor-type 'box
               mode-line-format '("%e" (:eval (codex-sidebar--usage-mode-line)))))
 
@@ -3832,7 +3947,14 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
 ;; map would mask gg and other motion keys, including Doom's leader.
 (with-eval-after-load 'evil
   (evil-set-initial-state 'codex-sidebar-mode 'motion)
+  (apply #'evil-define-key* 'motion codex-sidebar-mode-map codex-sidebar--list-bindings)
   (evil-define-key* 'motion codex-sidebar-mode-map
+    (kbd "C-e") #'codex-sidebar-list-scroll-down
+    (kbd "C-y") #'codex-sidebar-list-scroll-up
+    (kbd "C-d") #'codex-sidebar-list-half-down
+    (kbd "C-u") #'codex-sidebar-list-half-up
+    (kbd "C-f") #'codex-sidebar-list-page-down
+    (kbd "C-b") #'codex-sidebar-list-page-up
     (kbd "M-k") #'codex-sidebar-search
     "j" #'codex-sidebar-next-entry
     "k" #'codex-sidebar-previous-entry
