@@ -1,113 +1,144 @@
-# codex-sidebar
+> [!WARNING]
+> **This edition is entirely AI-generated.** The changes to the upstream package
+> and this guide were written by AI. Review the code and test it in a disposable
+> project before giving Codex access to important files.
 
-A project and thread sidebar for Codex CLI conversations in Emacs with Ghostel or vterm.
-The sidebar shows Pinned, Recents, Projects and optional SSH hosts. It uses the Codex app’s
-project names and order when the local server supplies them.
+# Codex Sidebar for Emacs
 
-Codex stores thread history on the machine running the session. A background client connects to its
-shared app-server daemon over its local WebSocket proxy. It reads metadata and
-tracks threads started by a normal `codex` terminal. Saved threads reopen with
-`codex resume` in the selected terminal. Reading a response fetches message
-text on demand. No separate inference client, local history database, SQLite
-scraping, or API key is needed beyond normal Codex CLI login.
+Keep a project open in Emacs while Codex works in a neighboring window.
+Resume a conversation from yesterday, fork it to try a different approach,
+or copy part of a reply into your buffer without leaving the editor.
 
-## Requirements
+The sidebar, tabs, search, and response reader are Emacs interfaces. The
+composer is the real Codex CLI running in vterm or Ghostel. It uses your
+existing Codex login and saved history. You can use plain Emacs throughout.
+Doom, Evil, Projectile, and a separate API key are all optional.
 
-- Emacs 29.1 or newer and Projectile 2.8 or newer.
-- For interactive threads, install vterm (the default) or Ghostel with
-  `ghostel-exec` (tested with 0.69.0) and its native module. The sidebar
-  loads the selected backend only when it needs to start a terminal.
-- Codex CLI on Emacs's `exec-path`, signed in using your normal setup.
-- The read-only message viewer uses Emacs's built-in Org mode. Install
-  Pandoc with `--sandbox` support on Emacs's `exec-path` to convert Markdown
-  to Org. Without it, the reader keeps the original text.
-- The app-server methods `thread/list`, `thread/loaded/list`, `thread/name/set`, and
-  `thread/archive`. Undo uses `thread/unarchive`. Pinning requires
-  `threadSection/list`, `threadSection/create` and `thread/section/move`.
-  The optional experimental `project/list` API provides the
-  project catalog. Tested with Codex CLI 0.180.0.
+[Download the package](https://github.com/larrasket/codex-sidebar/releases/latest/download/codex-sidebar.el) · [Install](#install) · [First session](#your-first-session) · [Keyboard guide](#plain-emacs-keys) · [SSH](#ssh-hosts) · [Doom](#doom-emacs-and-ghostel)
+
+## What it feels like
+
+Imagine you're reviewing a migration while another thread runs tests.
+Here's a sketch of the two panes.
+
+```text
+  12 threads       1 working  1 waiting  │  ← →   ▸ 1  Migration   ×    2  Tests  ×
+  + New thread                        n  │
+    Search threads                    /  │  › Compare the two migration plans.
+    Sort by priority                  s  │
+                                         │  • Both plans preserve the old table.
+  ▾ Needs your input                  1  │    The second lets us roll back sooner.
+    ? Migration             Needs input  │
+                                         │  • Queued follow-up inputs
+  ▾ Recents                           3  │    ? 1 question
+    ? Migration             Needs input  │      ⇧← to answer
+    ● Tests                     Working  │
+    ◆ Release notes                  4m  │  › Ask Codex to do anything
+```
+
+A question stays visible even if the thread's project is folded. Open the
+thread, press **Shift-Tab** at the answer hint, and choose a response. You
+can keep reading other threads while it works. A filled diamond marks an
+unread result. **Ctrl+Tab** takes you to the oldest one.
 
 ## Install
 
-Put this checkout on `load-path` and bind the entry point:
+1. Use **Emacs 29.1 or newer** on a system with a POSIX shell and Unix
+   sockets. Install the [Codex CLI](https://github.com/openai/codex) and
+   sign in. Check that `M-: (executable-find "codex") RET` shows its path.
+   If necessary, set `codex-sidebar-executable` to the absolute path.
+2. To open interactive conversations, install
+   [vterm](https://github.com/akermu/emacs-libvterm) or
+   [Ghostel](https://github.com/dakra/ghostel) and its native module.
+   Open a regular terminal with `M-x vterm` or `M-x ghostel` once to
+   finish its setup. Browsing history needs neither terminal package.
+3. Download [codex-sidebar.el](https://github.com/larrasket/codex-sidebar/releases/latest/download/codex-sidebar.el).
+   Run `M-x package-install-file RET` and select the downloaded file.
+4. Run **`M-x codex-sidebar-open`**. No init-file changes are required.
+   The first connection starts the local Codex app-server daemon if needed.
+
+To track the source repository instead, run `M-x package-vc-install RET`
+and enter `https://github.com/larrasket/codex-sidebar.git`. The source
+checkout also includes the optional [macOS helpers](#notifications).
+
+The package prefers vterm when both backends are available. When only
+Ghostel is installed, it selects Ghostel. To choose explicitly and add
+two global shortcuts of your own, put this in your init file.
 
 ```elisp
-(use-package codex-sidebar
-  :load-path "~/Git/github.com/ralt/codex-sidebar"
-  :commands codex-sidebar-open
-  :bind ("C-x c" . codex-sidebar-open))
+(setq codex-sidebar-terminal-backend 'ghostel) ; or 'vterm
+(keymap-global-set "C-c s" #'codex-sidebar-toggle)
+(keymap-global-set "C-c f" #'codex-sidebar-search)
 ```
 
-`M-x codex-sidebar-open` opens the sidebar on the left. Press `P` to browse a
-project, or `n` to choose where a new thread should start. Inside a project,
-`n` uses that project and asks which folder to use if it has several. Selecting
-a live thread reuses its buffer. Selecting a closed thread resumes its saved ID in a
-new terminal. Buffers are identified by thread ID, so multiple conversations in one
-project are independent.
+## Your first session
 
-Opening a local thread automatically adds its enclosing
-Git repository to Projectile, so it appears in your project switcher even if you
-never open a file. Ordinary directories are left alone. Git worktrees are supported.
+1. **Pick a conversation.** Press `/` in the sidebar and type part of a
+   title, project directory, or connected SSH host. Press `RET` to resume
+   it or `C-g` to cancel. To start fresh, press `n` and choose a project
+   or **Open folder…**. Inside a project, `n` uses that project.
+2. **Work in parallel.** Type into the CLI normally. Use `C-c C-s` to
+   move to the sidebar, then open another thread. Each live thread has
+   its own tab and draft. Use `C-c [` and `C-c ]` to switch tabs.
+3. **Read and copy.** In a thread, press `C-c r` to read the latest visible
+   reply in a temporary Org buffer. For an earlier message, use `C-c C-p`
+   or `C-c C-n` to highlight it first. Search with `C-s`, mark with
+   `C-SPC`, and copy with `M-w`. Press `w` with no selection to copy the
+   response, then `q` to return to the live thread.
+4. **Try a different approach.** Press `F` on a saved thread in the
+   sidebar or `C-c C-b` in a thread. Give the fork a title or press
+   `RET` to accept a suggestion such as **Fork 1 — Migration**. The
+   new tab has its own saved title and history. Both threads still work
+   in the **same directory**. Forking a conversation does not isolate files.
+5. **Come back later.** Press `C-c w` to close a terminal or `q` in the
+   sidebar to hide it. Saved conversations stay available. Send or save
+   any unsent draft before closing its terminal.
 
-## Doom Emacs and Ghostel
+Codex can give a fork created elsewhere the same title as its source.
+For identical titles on the same host, the sidebar numbers later copies
+with `#2`, `#3`, and so on, in creation order. This also works when
+the CLI omits fork ancestry. These labels appear at the start of narrow
+tabs and do not rewrite saved titles. Press `e` to save your own title.
 
-[Ghostel](https://github.com/dakra/ghostel) runs Codex in a terminal powered
-by Ghostty's `libghostty-vt`. It launches the program directly with separate
-arguments. After checking out this package, add these declarations to
-`packages.el` and adjust the checkout path.
+## Plain Emacs keys
 
-```elisp
-(package! codex-sidebar
-  :recipe (:local-repo "~/src/codex-sidebar" :files ("codex-sidebar.el")))
-(package! ghostel)
-(package! evil-ghostel)
-```
+`C-` means Control and `M-` means Meta, usually Alt or Option. Press the
+keys in sequence. These bindings are local to Codex buffers. The **Codex**
+menu changes with the current panel. Use `C-c ?` for the guide at any time.
 
-Add the following to `config.el`, then run `doom sync` and restart Emacs.
-If you already enable `evil-ghostel-mode`, keep your existing hook.
+| Where | Keys | Action |
+|---|---|---|
+| Any panel | `C-c C-s` | Move between the sidebar and the original panel |
+| Any panel | `C-c /` | Find a thread with Emacs completion |
+| Sidebar | `C-n` / `C-p`, or ↓ / ↑ | Move by selectable row, skipping gaps |
+| Sidebar | ← / → | Go to the parent or fold, expand or enter |
+| Sidebar | `RET` / `TAB` | Open the selected row or toggle its group |
+| Sidebar | `n` / `F` / `e` | Start a thread, fork, or rename |
+| Sidebar or reader | `SPC` / `DEL` | Page down or up |
+| Any panel | `C-v` / `M-v` | Page down or up |
+| Thread | `C-c C-p` / `C-c C-n` | Highlight previous or next message |
+| Thread | `C-c r` | Read the highlighted message or latest visible reply |
+| Thread | `C-c C-o` / `C-c C-f` | Open a link or attach a local file |
+| Reader | `C-SPC`, move, `M-w` | Copy a region with regular Emacs commands |
+| Reader | `w` / `q` | Copy the region or full response, or return |
 
-```elisp
-(use-package! evil-ghostel
-  :after (ghostel evil)
-  :hook (ghostel-mode . evil-ghostel-mode))
+Use `M-x codex-sidebar-search` from an ordinary editor buffer to go straight
+to a conversation. The picker works with standard completion, Vertico, and
+Orderless. A prefix argument includes full thread IDs.
 
-(use-package! codex-sidebar
-  :commands (codex-sidebar-toggle codex-sidebar-open codex-sidebar-search)
-  :init
-  (map! :leader
-        :desc "Codex threads"     "o C" #'codex-sidebar-toggle
-        :desc "Find Codex thread" "o /" #'codex-sidebar-search)
-  :config
-  (setq codex-sidebar-terminal-backend 'ghostel
-        codex-sidebar-state-file (expand-file-name "codex-sidebar-state.eld" doom-data-dir))
-  (add-hook 'codex-sidebar-mode-hook #'hl-line-mode))
-```
+## Compatibility
 
-Use `SPC o C` to focus the sidebar or hide it when focused. From a thread
-it selects that thread. Press `M-k` (`⌘K` on Macs with Command mapped to Meta)
-in the sidebar, a terminal or the Org reader. Use `SPC o /` from any project,
-including before you first open the sidebar. The picker uses Emacs completion
-and works with Vertico and Orderless. Filter by title, project directory or
-connected SSH host. Press `RET` to open the selected conversation or `C-g`
-to cancel without leaving the reader. It shows full IDs only for duplicate
-titles in the same directory. Invoke `codex-sidebar-search` with a prefix
-argument to include every ID.
+The CLI must support `app-server daemon`, `app-server proxy`, and
+`--remote unix://`. This version was tested with Codex CLI 0.180.0 and
+Ghostel 0.69.0. The app-server API is experimental. Browsing uses
+`thread/list`, forks use `thread/fork` and `thread/name/set`, and pinning
+uses the thread section API. The optional `project/list` method supplies
+Codex's project order.
 
-In a Ghostel terminal, `evil-ghostel` controls Escape. By default, full-screen
-terminal applications can receive Escape directly. For Escape to enter normal
-state in Codex only, add this hook. Press `i` to resume typing. `C-c C-r`
-toggles routing in the current terminal.
-
-```elisp
-(add-hook 'codex-sidebar-terminal-hook
-          (lambda ()
-            (when (and (derived-mode-p 'ghostel-mode)
-                       (bound-and-true-p evil-ghostel-mode))
-              (evil-ghostel-toggle-send-escape 3))))
-```
-
-No Doom or Evil package is required to use Ghostel. In plain Emacs, set
-`(setq codex-sidebar-terminal-backend 'ghostel)` before opening a thread.
+The reader uses built-in Org. Install Pandoc with `--sandbox` support for
+Markdown conversion. Without it, the reader keeps the original text.
+The package reads saved message text on demand. It stores sidebar
+preferences locally and leaves conversation history on the Codex host.
 
 ## Working in a thread
 
@@ -138,7 +169,7 @@ in the sidebar. Unsent text can be lost when you close a terminal.
 | `gt` / `gT` in Evil normal state | Next / previous thread |
 | `M-↑` / `M-↓` | Previous / next message |
 | `C-t`, `C-c r` or Evil normal `gr` | Move the cursor into the highlighted message or latest visible reply |
-| `Esc` after a message jump | Open the highlighted prompt, reply or progress message in the reader |
+| `Esc` after a message jump in Evil | Open the highlighted prompt, reply or progress message in the reader |
 | `v` / `V` in Evil normal state | Select characters / lines in the response |
 | `j` / `k` in Evil normal state | Scroll down / up by line, including counts such as `5k` |
 | `C-b` / `C-f` in Evil normal state | Page up / down |
@@ -211,7 +242,7 @@ From the prompt, `C-c C-o` opens a single detected target directly or offers
 completion when several are available. When the CLI shows a label without
 its URL, clicking the label checks the last 12 turns for a unique matching
 link. For an older, wrapped or ambiguous label, open its response in the
-Org reader with `M-↑` and `Esc`, then use `gf` on the link.
+Org reader with `M-↑` and `C-c r`, then use `C-c C-o` on the link.
 
 Relative paths start in the thread's project. SSH threads open files over
 TRAMP using the configured SSH destination. Opening a remote file can
@@ -228,8 +259,11 @@ original launch options. The CLI still handles input, questions and approvals.
 Drag with the left mouse button in a Codex terminal or the Org reader.
 Releasing the button copies the selected text to the Emacs kill ring
 and, with clipboard integration enabled, the system clipboard. A plain
-click or empty drag leaves the clipboard alone. Keyboard selections
-still use Evil's `y`.
+click or empty drag leaves the clipboard alone. For keyboard selection in plain Emacs, open the reader with
+`C-c r` and use `C-SPC`, then `M-w`. If the saved text arrives while a
+region is active, the reader keeps your selection and the visible excerpt.
+
+#### Reading with Evil
 
 Press `C-c r` from the composer, or `gr` in normal state. To choose an earlier
 message, press `⌘↑` until it is highlighted and then `Esc`. The cursor lands
@@ -270,8 +304,8 @@ before pressing Enter. Ordinary text uses your usual paste command.
 
 ## Choosing a project
 
-Press `P` for a searchable list of Codex projects, folders from history and
-Projectile folders. Select **Open folder…** for any other local directory.
+Press `P` for Codex projects, folders from history, projects known to
+built-in project.el, and Projectile folders when Projectile is loaded. Select **Open folder…** for any other local directory.
 An explicitly added folder stays in Emacs. Browsing never creates, renames or
 reorders projects in the Codex app. Project membership follows the server's
 assignment when available and otherwise uses the closest enclosing project
@@ -323,8 +357,8 @@ in your SSH configuration. Store personal settings outside shared dotfiles.
 
 ## Sidebar keys
 
-With Evil loaded, the sidebar uses motion state. These bindings are local to
-the sidebar and leave your leader keys available.
+These bindings are local to the sidebar. With Evil enabled, the sidebar
+uses motion state and leaves your leader keys available.
 
 | Key | Action |
 |---|---|
@@ -332,6 +366,7 @@ the sidebar and leave your leader keys available.
 | TAB | Fold or expand a section or project, or activate Show more / Show less |
 | F18 or mapped Caps Lock | Return to the originating panel without closing the sidebar |
 | Ctrl+Tab | Open the oldest unread thread, including folded groups |
+| F | Fork the selected thread into a new named tab |
 | n | Start in the highlighted project, or choose one from elsewhere |
 | P | Choose a project or open a local folder |
 | s | Toggle priority and recent order |
@@ -517,8 +552,8 @@ still apply.
   Set it to zero to disable periodic checks.
 - `codex-sidebar-request-timeout`: metadata RPC deadline.
 - `codex-sidebar-project-open-hook`: functions called with the thread directory
-  after opening a thread. Defaults to `codex-sidebar-register-project`; set it to
-  `nil` to disable automatic Projectile registration.
+  after opening a thread. When Projectile is loaded, the default hook
+  registers local Git roots. Set it to `nil` to disable registration.
 - `codex-sidebar-state-file`: project/group state, defaulting to
   `~/.emacs.d/codex-sidebar-state.eld`. It does not contain transcripts or tokens.
 - `codex-sidebar-server-arguments`: metadata server invocation, if your CLI
@@ -533,14 +568,72 @@ Errors appear in the sidebar. Server stderr is available in
 `*Codex sidebar server log*`. Requests are asynchronous and have deadlines.
 The last successful thread list remains visible on error.
 
+## Doom Emacs and Ghostel
+
+[Ghostel](https://github.com/dakra/ghostel) runs Codex in a terminal powered
+by Ghostty's `libghostty-vt`. It launches the program directly with separate
+arguments. Add these declarations to `packages.el` for a Doom installation with Evil.
+
+```elisp
+(package! codex-sidebar
+  :recipe (:host github :repo "larrasket/codex-sidebar" :files ("codex-sidebar.el")))
+(package! ghostel)
+(package! evil-ghostel)
+```
+
+Add the following to `config.el`, then run `doom sync` and restart Emacs.
+If you already enable `evil-ghostel-mode`, keep your existing hook.
+
+```elisp
+(use-package! evil-ghostel
+  :after (ghostel evil)
+  :hook (ghostel-mode . evil-ghostel-mode))
+
+(use-package! codex-sidebar
+  :commands (codex-sidebar-toggle codex-sidebar-open codex-sidebar-search)
+  :init
+  (map! :leader
+        :desc "Codex threads"     "o C" #'codex-sidebar-toggle
+        :desc "Find Codex thread" "o /" #'codex-sidebar-search)
+  :config
+  (setq codex-sidebar-terminal-backend 'ghostel
+        codex-sidebar-state-file (expand-file-name "codex-sidebar-state.eld" doom-data-dir)))
+```
+
+Use `SPC o C` to focus the sidebar or hide it when focused. From a thread
+it selects that thread. Press `M-k` (`⌘K` on Macs with Command mapped to Meta)
+in the sidebar, a terminal or the Org reader. Use `SPC o /` from any project.
+Use the [plain Emacs keys](#plain-emacs-keys) if you run Doom without Evil.
+
+In a Ghostel terminal, `evil-ghostel` controls Escape. By default, full-screen
+terminal applications can receive Escape directly. For Escape to enter normal
+state in Codex only, add this hook. Press `i` to resume typing. `C-c C-r`
+toggles routing in the current terminal.
+
+```elisp
+(add-hook 'codex-sidebar-terminal-hook
+          (lambda ()
+            (when (and (derived-mode-p 'ghostel-mode)
+                       (bound-and-true-p evil-ghostel-mode))
+              (evil-ghostel-toggle-send-escape 3))))
+```
+
+No Doom or Evil package is required to use Ghostel. In plain Emacs, set
+`(setq codex-sidebar-terminal-backend 'ghostel)` before opening a thread.
+
 ## Development
 
 ```sh
 make check
 ```
 
-This byte-compiles with warnings as errors and runs ERT regression checks. The
-tests use temporary directories and do not send prompts to a model. Install
-both terminal packages with their native modules, Evil, and the Codex CLI
-to run all integration tests. Tests for missing optional packages are skipped. App-server documentation:
-https://learn.chatgpt.com/docs/app-server
+This byte-compiles with warnings as errors and runs the ERT regression
+suite. The tests use temporary directories and send no prompts to a model.
+Optional integration tests need vterm and Ghostel with native modules,
+Evil, evil-ghostel, Projectile, Pandoc, and the Codex CLI. Tests skip
+integrations that are unavailable.
+
+## Acknowledgments
+
+This project builds on [Florian Margaine’s original codex-sidebar](https://github.com/ralt/codex-sidebar).
+The GitHub release contains an independently installable Emacs package.

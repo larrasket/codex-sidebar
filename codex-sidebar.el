@@ -1,14 +1,17 @@
 ;;; codex-sidebar.el --- Project and thread navigation for Codex CLI -*- lexical-binding: t; -*-
 
 ;; Author: Florian Margaine
-;; Version: 0.5.0
-;; Package-Requires: ((emacs "29.1") (projectile "2.8.0"))
+;; Version: 0.6.0
+;; URL: https://github.com/larrasket/codex-sidebar
+;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: tools, terminals
 
 ;;; Commentary:
 ;; A project/thread sidebar backed by Codex app-server metadata.  Conversations
 ;; run in Ghostel or vterm buffers.  Selected responses are read on demand.
-;; Entry point: `codex-sidebar-open'.
+;; Start with M-x codex-sidebar-open.  Press ? for keys, / to find a
+;; conversation, or n for a new one.  C-c C-s switches between panes.
+;; The browser uses built-in project.el.  Projectile and Evil are optional.
 
 ;;; Code:
 
@@ -18,7 +21,12 @@
 (require 'seq)
 (require 'tab-line)
 (require 'url-util)
-(require 'projectile)
+(require 'project)
+(require 'easymenu)
+(declare-function projectile-project-root "projectile")
+(declare-function projectile-add-known-project "projectile" (project))
+(defvar projectile-project-root-cache)
+(defvar projectile-known-projects)
 (declare-function evil-define-minor-mode-key "evil-core" (state mode key def &rest bindings))
 (declare-function evil-normalize-keymaps "evil-core" (&optional state))
 (declare-function evil-normal-state "evil-states" (&optional arg))
@@ -67,7 +75,8 @@
 (defcustom codex-sidebar-server-arguments '("app-server" "proxy")
   "Arguments for the metadata process.  These never start an inference turn."
   :type '(repeat string))
-(defcustom codex-sidebar-terminal-backend 'vterm
+(defcustom codex-sidebar-terminal-backend
+  (if (and (not (locate-library "vterm")) (locate-library "ghostel")) 'ghostel 'vterm)
   "Terminal to use for newly opened threads.  Live threads keep their backend.
 Install the selected package and its native module separately."
   :type '(choice (const :tag "vterm" vterm)
@@ -231,6 +240,7 @@ Never share a control socket across different Emacs instances or profiles."
     codex-sidebar--threads))
 
 (defun codex-sidebar--set-history (profile threads)
+  (codex-sidebar--label-duplicates threads)
   (if profile (setf (codex-sidebar--ssh-threads (codex-sidebar--ssh-state profile)) threads)
     (setq codex-sidebar--threads threads)))
 
@@ -269,14 +279,17 @@ Never share a control socket across different Emacs instances or profiles."
         root)))
 
 (defun codex-sidebar--context ()
-  "Return the current Projectile project, or a temporary directory project."
+  "Return the current project, or a temporary directory project."
   (if (and (derived-mode-p 'codex-sidebar-mode) codex-sidebar--selected)
       (cl-find codex-sidebar--selected codex-sidebar--projects :key (lambda (p) (plist-get p :root)) :test #'equal)
-    (let* ((root (ignore-errors
-                   ;; Explicit navigation should notice newly initialized repos,
-                   ;; even if Projectile cached a negative lookup earlier.
-                   (let ((projectile-project-root-cache (make-hash-table :test #'equal)))
-                     (projectile-project-root))))
+    (let* ((root (unless (file-remote-p default-directory)
+                   (or (and (featurep 'projectile)
+                            (ignore-errors
+                              ;; Notice repositories created since the last lookup.
+                              (let ((projectile-project-root-cache (make-hash-table :test #'equal)))
+                                (projectile-project-root))))
+                       (when-let* ((project (project-current nil))) (project-root project))
+                       (locate-dominating-file default-directory ".git"))))
            (directory (codex-sidebar--directory (or root default-directory))))
       (list :root directory :name (file-name-nondirectory (directory-file-name directory))
             :temporary (not root)))))
@@ -476,7 +489,7 @@ Never share a control socket across different Emacs instances or profiles."
                         (string-prefix-p "pending:" (gethash "id" d))
                         (equal root (codex-sidebar--thread-root d))))
                  codex-sidebar--drafts)))
-    (when draft
+    (when (and draft (not (gethash "forkedFromId" thread)))
       (let* ((old-id (codex-sidebar--thread-key draft)) (id (codex-sidebar--thread-key thread))
              (buffer (gethash old-id codex-sidebar--terminals)))
         (maphash (lambda (key value) (puthash key value draft)) thread)
@@ -815,7 +828,8 @@ end run"
                       (cl-find id (codex-sidebar--history (car-safe id))
                                :test #'equal :key #'codex-sidebar--thread-key)))
          (project (codex-sidebar--notification-line (codex-sidebar--notification-project thread) 38))
-         (name (codex-sidebar--notification-line (codex-sidebar--get thread "name") 110))
+         (name (and (not (string-blank-p (or (codex-sidebar--get thread "name") "")))
+                    (codex-sidebar--notification-line (codex-sidebar--title thread) 110)))
          (start (buffer-local-value 'codex-sidebar--turn-start buffer))
          (elapsed (and start (eq event 'completed) (floor (- (float-time) start))))
          (duration (when (and elapsed (>= elapsed 5))
@@ -1398,11 +1412,38 @@ Keep the current view on error."
     (if (gethash :remote thread) cwd
       (condition-case nil (codex-sidebar--directory cwd) (error cwd)))))
 
-(defun codex-sidebar--title (thread)
-  (let ((title (or (codex-sidebar--get thread "name") (codex-sidebar--get thread "preview"))))
+(defun codex-sidebar--base-title (thread)
+  "Return the unadorned title of THREAD, falling back to its preview."
+  (let* ((name (codex-sidebar--get thread "name"))
+         (title (if (string-blank-p (or name "")) (codex-sidebar--get thread "preview") name)))
     (if (and (stringp title) (not (string-empty-p (string-trim title))))
         (replace-regexp-in-string "[\n\r\t ]+" " " (string-trim title))
       "New thread")))
+
+(defun codex-sidebar--label-duplicates (threads)
+  "Disambiguate identical titles in one host's THREADS without saving edits.
+Codex can omit forkedFromId from thread/list.  Number by creation, never
+recency, and put the number first so it survives narrow tabs."
+  (let ((groups (make-hash-table :test #'equal)))
+    (dolist (thread threads)
+      (remhash :title-prefix thread)
+      (push thread (gethash (codex-sidebar--base-title thread) groups)))
+    (maphash
+     (lambda (_title group)
+       (when (cdr group)
+         (setq group
+               (sort group (lambda (a b)
+                             (let ((x (or (gethash "createdAt" a) 0))
+                                   (y (or (gethash "createdAt" b) 0)))
+                               (if (= x y) (string< (gethash "id" a) (gethash "id" b))
+                                 (< x y))))))
+         (cl-loop for thread in (cdr group) for n from 2
+                  do (puthash :title-prefix (format "#%d  " n) thread))))
+     groups)))
+
+(defun codex-sidebar--title (thread)
+  "Return the display title of THREAD, including any disambiguating prefix."
+  (concat (codex-sidebar--get thread :title-prefix) (codex-sidebar--base-title thread)))
 
 (defun codex-sidebar--live-buffer (id)
   (let ((buffer (gethash id codex-sidebar--terminals)))
@@ -1518,7 +1559,9 @@ Keep the current view on error."
          (seen (make-hash-table :test #'equal))
          (folders (unless (and sidebar catalog)
                     (append (mapcar #'codex-sidebar--thread-root codex-sidebar--threads)
-                            (unless sidebar projectile-known-projects)))))
+                            (unless sidebar
+                              (append (bound-and-true-p projectile-known-projects)
+                                      (project-known-project-roots)))))))
     (dolist (p projects)
       (dolist (root (plist-get p :roots)) (puthash root t seen)))
     (dolist (p codex-sidebar--projects)
@@ -1702,7 +1745,7 @@ Keep the current view on error."
       (insert "\n")
       (when (codex-sidebar--section 'remote "Remote" (length codex-sidebar-remotes))
         (mapc #'codex-sidebar--remote-rows codex-sidebar-remotes)))
-    (insert "\n" (propertize "  TAB fold  Caps switch  n new  P project\n" 'face 'shadow))
+    (insert "\n" (propertize "  TAB fold  C-c C-s return  F fork\n" 'face 'shadow))
     (insert (propertize "  p pin  e edit  d archive  u undo  " 'face 'shadow))
     (insert-text-button "? help" 'follow-link t 'action (lambda (_) (codex-sidebar-help)))
     (insert "\n")))
@@ -2452,6 +2495,29 @@ Leave plain replies alone so their indentation and blank lines survive."
   (if delete (user-error "The response is read-only")
     (buffer-substring-no-properties beg end)))
 
+(defun codex-sidebar-copy-response ()
+  "Copy the active region, or the entire response when no region is active."
+  (interactive)
+  (unless codex-sidebar--reader-source (user-error "Open a response first"))
+  (if (use-region-p)
+      (call-interactively #'kill-ring-save)
+    (kill-new (buffer-substring-no-properties (point-min) (point-max)))
+    (message "Copied the response")))
+
+(define-minor-mode codex-sidebar-response-mode
+  "Local navigation and copying commands for a read-only response."
+  :interactive nil
+  :lighter nil
+  :keymap (define-keymap
+            "q" #'codex-sidebar-response-quit
+            "i" #'codex-sidebar-response-insert
+            "w" #'codex-sidebar-copy-response
+            "SPC" #'scroll-up-command "DEL" #'scroll-down-command
+            "?" #'codex-sidebar-help "C-c ?" #'codex-sidebar-help
+            "C-c C-s" #'codex-sidebar-open "<f18>" #'codex-sidebar-open
+            "C-c /" #'codex-sidebar-search "M-k" #'codex-sidebar-search
+            "C-c C-o" #'codex-sidebar-open-link "<f3>" #'isearch-forward))
+
 (defun codex-sidebar--setup-reader (source row)
   "Prepare a read-only Org buffer for the selected ROW from SOURCE."
   ;; Initialize on an empty buffer.  Replies are data, not startup settings
@@ -2469,12 +2535,14 @@ Leave plain replies alone so their indentation and blank lines survive."
   (visual-line-mode 1)
   (setq-local codex-sidebar--reader-source source codex-sidebar--reader-row row
               filter-buffer-substring-function #'codex-sidebar--response-text
-              evil-respect-visual-line-mode t
               tab-line-tabs-function #'codex-sidebar--tabs
               tab-line-format '(:eval (codex-sidebar--format-tabs)))
-  (unless (bound-and-true-p evil-local-mode) (evil-local-mode 1))
-  (evil-normal-state)
-  (evil-normalize-keymaps))
+  (codex-sidebar-response-mode 1)
+  (when (with-current-buffer source (bound-and-true-p evil-local-mode))
+    (setq-local evil-respect-visual-line-mode t)
+    (unless (bound-and-true-p evil-local-mode) (evil-local-mode 1))
+    (evil-normal-state)
+    (evil-normalize-keymaps)))
 
 (defun codex-sidebar--discard-reader ()
   "Release this terminal's temporary response text."
@@ -2482,8 +2550,8 @@ Leave plain replies alone so their indentation and blank lines survive."
     (kill-buffer codex-sidebar--reader))
   (setq codex-sidebar--reader nil))
 
-(defun codex-sidebar-response-quit ()
-  "Return to the original live terminal in normal state."
+(defun codex-sidebar-response-quit (&optional keep-selection)
+  "Return to the live terminal.  KEEP-SELECTION retains the message anchor."
   (interactive)
   (let ((source codex-sidebar--reader-source)
         (row codex-sidebar--reader-row)
@@ -2491,7 +2559,8 @@ Leave plain replies alone so their indentation and blank lines survive."
     (if (not (buffer-live-p source)) (kill-buffer (current-buffer))
       (switch-to-buffer source)
       (codex-sidebar--discard-reader)
-      (when-let* ((rows (codex-sidebar--message-rows nil))
+      (when-let* (((or keep-selection (bound-and-true-p evil-local-mode)))
+                  (rows (codex-sidebar--message-rows nil))
                   (match (or (cl-find row rows :test #'equal)
                              (cl-find (if (consp row) (cdr row) row) rows
                                       :key #'cdr :test #'equal))))
@@ -2504,13 +2573,13 @@ Leave plain replies alone so their indentation and blank lines survive."
   (codex-sidebar-response-quit)
   (when (bound-and-true-p codex-sidebar-terminal-mode)
     (codex-sidebar--reply-scroll-mode -1)
-    (evil-insert-state)))
+    (when (bound-and-true-p evil-local-mode) (evil-insert-state))))
 
 (defun codex-sidebar--reader-navigation (command)
   "Return a binding that runs COMMAND on the original terminal."
   (lambda ()
     (interactive)
-    (codex-sidebar-response-quit)
+    (codex-sidebar-response-quit (memq command '(codex-sidebar-previous-message codex-sidebar-next-message)))
     (when (bound-and-true-p codex-sidebar-terminal-mode)
       (call-interactively command))))
 
@@ -2582,7 +2651,9 @@ Leave plain replies alone so their indentation and blank lines survive."
           (evil-visual-make-selection (codex-sidebar--reader-point from)
                                       (codex-sidebar--reader-point at) type)
         (goto-char (codex-sidebar--reader-point at)))
-      (message "v/V select   y copy   i type   q return")
+      (message (if (bound-and-true-p evil-local-mode)
+                   "v/V select   y copy   i type   q return"
+                 "C-SPC mark   M-w copy region   w copy response   q return   ? help"))
       (current-buffer))))
 
 (defun codex-sidebar--message-excerpt ()
@@ -2656,7 +2727,9 @@ Leave plain replies alone so their indentation and blank lines survive."
                    (when (and (if reader (and (eq source codex-sidebar--reader-source)
                                               (not (buffer-modified-p)))
                                 (codex-sidebar--copying-p))
-                              (memq (bound-and-true-p evil-state) '(normal visual)))
+                              (if (bound-and-true-p evil-local-mode)
+                                  (memq (bound-and-true-p evil-state) '(normal visual))
+                                (not (use-region-p))))
                      (funcall callback (codex-sidebar--get result "data")
                               (codex-sidebar--get result "nextCursor")))))))
            (progress (turn-id cursor resume)
@@ -2746,10 +2819,14 @@ Freeze only the displayed terminal.  The underlying turn keeps running."
                (not (eq (bound-and-true-p evil-state) 'normal)))
       (evil-normal-state))
     (goto-char target)
-    (when (bound-and-true-p evil-local-mode)
-      (message "Read response   v/V select   y copy   i type   q resume")
-      (cond ((and highlighted explicit) (codex-sidebar--read-saved-response t))
-            ((not (codex-sidebar--scrollback-p)) (codex-sidebar--read-saved-response))))))
+    (if (bound-and-true-p evil-local-mode)
+        (progn
+          (message "Read response   v/V select   y copy   i type   q resume")
+          (cond ((and highlighted explicit) (codex-sidebar--read-saved-response t))
+                ((not (codex-sidebar--scrollback-p)) (codex-sidebar--read-saved-response))))
+      ;; A plain terminal keymap owns printable keys, so put point in Org
+      ;; immediately.  Keep the visible excerpt if history is unavailable.
+      (codex-sidebar--read-saved-response t))))
 
 (defun codex-sidebar--end-reading ()
   "Resume display updates without sending input to Codex."
@@ -3448,6 +3525,27 @@ Leave the prompt in the composer for review."
     (define-key map (kbd "C-c [") #'codex-sidebar-previous-tab)
     map))
 
+(defconst codex-sidebar--panel-bindings
+  (list (kbd "C-c C-s") #'codex-sidebar-open
+        (kbd "C-c /") #'codex-sidebar-search
+        (kbd "C-c ?") #'codex-sidebar-help
+        (kbd "C-c C-b") #'codex-sidebar-fork
+        (kbd "C-c C-p") #'codex-sidebar-previous-message
+        (kbd "C-c C-n") #'codex-sidebar-next-message)
+  "Portable panel keys, including for text terminals.")
+
+(cl-loop for (key command) on codex-sidebar--panel-bindings by #'cddr
+         do (define-key codex-sidebar-terminal-mode-map key command))
+
+(dolist (key '("M-<up>" "M-<down>" "C-c C-p" "C-c C-n" "C-c C-b"
+               "C-c <up>" "C-c <down>" "C-<tab>" "C-c w" "C-c !"
+               "C-c <left>" "C-c <right>" "C-c [" "C-c ]" "M-[" "M-]"))
+  (define-key codex-sidebar-response-mode-map (kbd key)
+              (codex-sidebar--reader-navigation (lookup-key codex-sidebar-terminal-mode-map (kbd key)))))
+
+(define-key codex-sidebar-terminal-mode-map (kbd "C-v") #'codex-sidebar-scroll-page-down)
+(define-key codex-sidebar-terminal-mode-map (kbd "M-v") #'codex-sidebar-scroll-page-up)
+
 (defconst codex-sidebar--native-bindings
   (list [down-mouse-1] #'codex-sidebar--mouse-press
         [down-mouse-2] #'ignore
@@ -3516,6 +3614,8 @@ Keep Meta keys and terminal-frame escape sequences intact."
 
 (with-eval-after-load 'evil
   (advice-add 'evil-esc :before-until #'codex-sidebar--decode-bracket)
+  (apply #'evil-define-minor-mode-key '(normal insert) 'codex-sidebar-terminal-mode
+         codex-sidebar--panel-bindings)
   (apply #'evil-define-minor-mode-key '(normal insert visual) 'codex-sidebar-terminal-mode
          codex-sidebar--native-bindings)
   (evil-define-minor-mode-key 'insert 'codex-sidebar-terminal-mode
@@ -3698,10 +3798,10 @@ reconnects.  Only the local Codex CLI handles terminal input and redraws."
       (with-current-buffer buffer (vterm--sentinel process event)))))
 
 (defun codex-sidebar-register-project (directory)
-  "Add DIRECTORY's enclosing Git repository to Projectile's known projects.
+  "If Projectile is loaded, register DIRECTORY's enclosing Git repository.
 Ordinary directories are left alone.  A Git worktree's .git file also
 counts as a repository, and Projectile's ignored projects are respected."
-  (unless (file-remote-p directory)
+  (when (and (featurep 'projectile) (not (file-remote-p directory)))
     (when-let* ((root (locate-dominating-file directory ".git")))
       (projectile-add-known-project (codex-sidebar--directory root)))))
 
@@ -3961,15 +4061,81 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
           ((or (not old) (yes-or-no-p (format "Move from %s to Pinned? " old)))
            (codex-sidebar--pin-section (gethash :remote thread) move)))))
 
+(defun codex-sidebar--fork-title (thread)
+  "Suggest a distinct title for a new branch of THREAD."
+  (let* ((base (unless (string-blank-p (or (gethash "name" thread) ""))
+                 (replace-regexp-in-string (rx string-start "Fork " (+ digit) " — ")
+                                           "" (codex-sidebar--base-title thread))))
+         (titles (mapcar #'codex-sidebar--base-title (codex-sidebar--history (gethash :remote thread)))))
+    (cl-loop for n from 1 for title = (concat (format "Fork %d" n) (and base (concat " — " base)))
+             unless (member title titles) return title)))
+
+(defun codex-sidebar--fork-thread (parent title ready)
+  "Create a fork of PARENT, save TITLE on the child, then call READY."
+  (let ((profile (gethash :remote parent)) (source (gethash "id" parent)))
+    (codex-sidebar--request-for
+     profile "thread/fork"
+     `((threadId . ,source) (excludeTurns . t) (deferGoalContinuation . t))
+     (lambda (reply)
+       (let* ((child (gethash "thread" reply))
+              (id (codex-sidebar--get child "id")))
+         (if (or (not (stringp id)) (string-empty-p id) (equal source id))
+             (message "Codex did not return a new thread ID")
+           (when profile (puthash :remote profile child))
+           ;; The terminal owns the conversation.  Release the metadata
+           ;; client's subscription even if the rename fails.
+           (codex-sidebar--request-for profile "thread/unsubscribe" `((threadId . ,id)) #'ignore #'ignore)
+           (cl-labels ((finish ()
+                         (codex-sidebar--set-history
+                          profile (cons child (cl-remove id (codex-sidebar--history profile)
+                                                         :key (lambda (th) (gethash "id" th))
+                                                         :test #'equal)))
+                         (codex-sidebar--schedule-render)
+                         (funcall ready child)))
+             (codex-sidebar--request-for
+              profile "thread/name/set" `((threadId . ,id) (name . ,title))
+              (lambda (_) (puthash "name" title child) (finish))
+              (lambda (reason)
+                (finish)
+                (message "Fork created. Rename it with e in the sidebar (%s)" reason))))))))))
+
+(defun codex-sidebar-fork ()
+  "Fork the selected saved thread into a separately named tab."
+  (interactive)
+  (let* ((window (selected-window)) (buffer (current-buffer))
+         (parent (if (derived-mode-p 'codex-sidebar-mode)
+                     (codex-sidebar--saved-thread)
+                   (cl-find codex-sidebar-thread-id (codex-sidebar--history (car-safe codex-sidebar-thread-id))
+                            :key #'codex-sidebar--thread-key :test #'equal))))
+    (unless (and parent (not (string-prefix-p "pending:" (gethash "id" parent)))
+                 (not (memq parent codex-sidebar--drafts)))
+      (user-error "Choose a saved thread to fork"))
+    (let* ((suggestion (codex-sidebar--fork-title parent))
+           (title (string-trim (read-string (format-prompt "Fork title" suggestion) nil nil suggestion))))
+      (when (or (string-empty-p title) (equal title (codex-sidebar--base-title parent)))
+        (user-error "Choose a distinct title for the fork"))
+      (codex-sidebar--fork-thread
+       parent title
+       (lambda (child)
+         (run-at-time 0 nil
+                      (lambda ()
+                        (if (and (eq window (selected-window)) (eq buffer (window-buffer window))
+                                 (not (active-minibuffer-window)))
+                            (codex-sidebar--open-thread child)
+                          (message "Fork ready in the sidebar")))))))))
+
 (defun codex-sidebar-rename-chat ()
   "Rename the saved thread on the current line."
   (interactive)
   (let* ((thread (codex-sidebar--saved-thread))
-         (name (string-trim (read-string "Thread title: " (codex-sidebar--title thread)))))
+         (name (string-trim (read-string "Thread title: " (codex-sidebar--base-title thread)))))
     (when (string-empty-p name) (user-error "Title cannot be empty"))
     (codex-sidebar--request-for (gethash :remote thread)
      "thread/name/set" `((threadId . ,(gethash "id" thread)) (name . ,name))
-     (lambda (_result) (puthash "name" name thread) (codex-sidebar--render)))))
+     (lambda (_result)
+       (puthash "name" name thread)
+       (codex-sidebar--label-duplicates (codex-sidebar--history (gethash :remote thread)))
+       (codex-sidebar--render)))))
 
 (defun codex-sidebar-archive-chat ()
   "Archive the selected thread after confirmation."
@@ -4000,44 +4166,38 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
        (codex-sidebar--refresh-for (gethash :remote thread))
        (message "Restored %s" (codex-sidebar--title thread))))))
 
+;;;###autoload
 (defun codex-sidebar-help ()
-  "Show the sidebar controls."
+  "Show the workflow and keys for the current editing style."
   (interactive)
   (with-help-window "*Codex sidebar keys*"
-    (princ "Thread navigation\n\n")
-    (princ "M-k         Find a conversation by title, project or SSH host\n")
-    (princ "Caps / F18  Switch between the sidebar and the originating panel\n")
-    (princ "C-/         Focus the Emacs sidebar (also ← at the agents hint)\n")
-    (princ "C-c C-o / gf Open a link or choose one. Click to visit a file beside the thread\n")
-    (princ "F3          Search this buffer in Emacs\n")
-    (princ "Shift-Tab   Open a queued question at ⇧← to answer, otherwise send Shift-Tab\n")
-    (princ "M-[ / M-]   Previous / next tab (also C-[ / C-])\n")
-    (princ "M-↑ / M-↓   Previous / next message, then scroll with j and k\n")
-    (princ "C-t / gr    Read response (also C-c r or Esc after a message jump)\n")
-    (princ "Evil copy    v/V select, C-d/C-u scroll, y copy, i type, q return\n")
-    (princ "gg V G y     Copy a whole saved message in the response view\n")
-    (princ "Evil normal  j/k lines, C-d/C-u half pages, C-f/C-b pages, gg/G top/bottom\n")
-    (princ "C-c ↑ / ↓   Start of latest reply / bottom\n")
-    (princ "Ctrl+Tab    Open oldest unread thread\n")
-    (princ "C-c ← / →   Back / forward through visited thread tabs\n")
-    (princ "! / C-c !   Last notification from sidebar / terminal\n")
-    (princ "C-c w or ×  Close a terminal tab, keeping the saved thread\n")
-    (princ "Sidebar browsing\n\n")
-    (princ "↑ / ↓       Previous / next row (also k / j in Evil)\n")
-    (princ "{ / }       Previous / next section\n")
-    (princ "PgUp/PgDn   Previous / next page (also C-b / C-f in Evil)\n")
-    (princ "C-u / C-d   Half page up / down in Evil, C-y / C-e for one line\n")
-    (princ "Tab         Fold or expand, including Show more in Recents and projects\n")
-    (princ "Enter       Open or expand the selected row\n")
-    (princ "n / P       New thread / choose a local project\n")
-    (princ "/           Search\ns           Change sort order\n")
-    (princ "p           Pin or unpin\n")
-    (princ "e or r      Edit title\n")
-    (princ "d or a      Archive after confirmation\n")
-    (princ "u           Restore last archive\n")
-    (princ "gr or g     Refresh (Evil or plain Emacs)\n")
-    (princ "Enter / x   Connect / disconnect remote metadata on a host row\n")
-    (princ "q           Hide sidebar\n")))
+    (princ "Open with M-x codex-sidebar-open.  Press / to find a thread or n to start.\n\n")
+    (princ "Across panels\n  C-c C-s       Switch between sidebar and original panel\n")
+    (princ "  C-c /         Search titles, projects and connected hosts\n")
+    (princ "  C-c ?         Show this guide\n\n")
+    (princ "Sidebar\n  C-n / C-p     Next / previous row (also ↓ / ↑)\n")
+    (princ "  ← / →         Parent or fold / enter or open\n")
+    (princ "  C-v / M-v     Page down / up      { / }  Previous / next group\n")
+    (princ "  RET / TAB     Open / fold or expand\n")
+    (princ "  n / P / F     New thread / choose project / fork selected thread\n")
+    (princ "  p / e / s     Pin / rename / change sort order\n")
+    (princ "  d / u         Archive after confirmation / undo archive\n")
+    (princ "  RET / x       Connect / disconnect on an SSH host\n")
+    (princ "  ! / q         Last notification / hide sidebar\n\n")
+    (princ "Live thread\n  C-c [ / ]     Previous / next tab     C-c w  Close tab, keep history\n")
+    (princ "  C-c ← / →     Back / forward          C-c !  Last notification\n")
+    (princ "  C-Tab         Oldest unread           C-c C-b  Fork into a new tab\n")
+    (princ "  C-c C-p / C-n Previous / next message (also M-↑ / M-↓)\n")
+    (princ "  C-c ↑ / ↓     Latest reply / live prompt\n")
+    (princ "  C-c r         Read the selected message or latest reply\n")
+    (princ "  C-c C-o       Open a link             C-c C-f  Attach a local file\n")
+    (princ "  Shift-Tab     Answer queued questions at the ⇧← hint\n\n")
+    (princ "Org reader\n  C-SPC / M-w   Mark / copy selection   w  Copy the response\n")
+    (princ "  C-s           Search                  q  Return to the terminal\n")
+    (when (featurep 'evil)
+      (princ "\nEvil\n  j/k  Lines    C-d/C-u  Half pages    C-f/C-b  Pages    gg/G  Ends\n")
+      (princ "  gr   Read in a thread or refresh in the sidebar     gf  Open link\n")
+      (princ "  v/V  Select   y  Copy   i  Resume typing   Esc after a jump  Read\n"))))
 
 (defvar codex-sidebar-mode-map
   (let ((map (make-sparse-keymap)))
@@ -4074,6 +4234,16 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
 (cl-loop for (key command) on codex-sidebar--list-bindings by #'cddr
          do (define-key codex-sidebar-mode-map key command))
 
+(dolist (binding '(("C-n" . codex-sidebar-next-entry) ("C-p" . codex-sidebar-previous-entry)
+                   ("C-v" . codex-sidebar-list-page-down) ("M-v" . codex-sidebar-list-page-up)
+                   ("SPC" . codex-sidebar-list-page-down) ("DEL" . codex-sidebar-list-page-up)
+                   ("M-<" . codex-sidebar-first-entry) ("M->" . codex-sidebar-last-entry)
+                   ("<left>" . codex-sidebar-parent) ("<right>" . codex-sidebar-expand-or-open)
+                   ("C-c C-s" . codex-sidebar-return-to-panel) ("C-c /" . codex-sidebar-search)
+                   ("C-c ?" . codex-sidebar-help) ("F" . codex-sidebar-fork)
+                   ("C-c C-b" . codex-sidebar-fork)))
+  (define-key codex-sidebar-mode-map (kbd (car binding)) (cdr binding)))
+
 (defun codex-sidebar--setup-list-scrolling ()
   "Use sidebar row scrolling with the user's native mouse wheel settings."
   (setq-local scroll-conservatively 101
@@ -4084,8 +4254,37 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
 (define-derived-mode codex-sidebar-mode special-mode "Codex"
   "Navigate pinned and recent threads and browse Codex projects."
   (codex-sidebar--setup-list-scrolling)
+  (hl-line-mode 1)
   (setq-local truncate-lines t cursor-type 'box
               mode-line-format '("%e" (:eval (codex-sidebar--usage-mode-line)))))
+
+;; The menu is local to each panel.  Keep it usable without a modifier
+;; convention, function keys, or an external keyboard remapper.
+(dolist (map (list codex-sidebar-mode-map codex-sidebar-terminal-mode-map
+                   codex-sidebar-response-mode-map))
+  (define-key map [menu-bar codex-sidebar]
+              (cons "Codex"
+                    (easy-menu-create-menu
+                     "Codex"
+                     (append
+                      '(["Find Conversation…" codex-sidebar-search t])
+                      (cond
+                       ((eq map codex-sidebar-mode-map)
+                        '(["New Thread…" codex-sidebar-compose t]
+                          ["Choose Project…" codex-sidebar-select-project t]
+                          ["Fork Thread…" codex-sidebar-fork (eq (plist-get (codex-sidebar--entry) :kind) 'thread)]
+                          ["Refresh" codex-sidebar-refresh t]
+                          ["Return to Panel" codex-sidebar-return-to-panel t]))
+                       ((eq map codex-sidebar-terminal-mode-map)
+                        '(["Show Sidebar" codex-sidebar-open t]
+                          ["Fork Thread…" codex-sidebar-fork t]
+                          ["Read Response" codex-sidebar-read-response t]
+                          ["Attach File…" codex-sidebar-attach-file (not (consp codex-sidebar-thread-id))]
+                          ["Close Tab" codex-sidebar-close-tab t]))
+                       (t '(["Show Sidebar" codex-sidebar-open t]
+                            ["Copy Response or Region" codex-sidebar-copy-response t]
+                            ["Return to Thread" codex-sidebar-response-quit t])))
+                      '("--" ["Keyboard Shortcuts" codex-sidebar-help t]))))))
 
 ;; Give Evil a local prefix map for g.  Overriding the whole special-mode
 ;; map would mask gg and other motion keys, including Doom's leader.
@@ -4113,6 +4312,9 @@ With prefix SHOW-IDS, include full IDs for all threads, not just duplicates."
     (kbd "TAB") #'codex-sidebar-toggle-project
     (kbd "<tab>") #'codex-sidebar-toggle-project
     "n" #'codex-sidebar-compose
+    "F" #'codex-sidebar-fork
+    (kbd "C-c C-b") #'codex-sidebar-fork
+    (kbd "C-c C-s") #'codex-sidebar-return-to-panel
     "s" #'codex-sidebar-toggle-sort
     "!" #'codex-sidebar-last-notification
     (kbd "C-<tab>") #'codex-sidebar-oldest-unread

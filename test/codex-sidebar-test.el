@@ -1,6 +1,7 @@
 ;;; codex-sidebar-test.el --- Regression tests -*- lexical-binding: t; -*-
 (require 'ert)
 (require 'codex-sidebar)
+(require 'projectile nil t)
 
 (defun codex-sidebar-test--object (&rest pairs)
   (let ((object (make-hash-table :test #'equal)))
@@ -40,6 +41,7 @@
        (delete-directory directory t))))
 
 (ert-deftest codex-sidebar-projectile-root-wins-over-subdirectory ()
+  (skip-unless (featurep 'projectile))
   (codex-sidebar-test--isolated
     (let ((default-directory (file-name-as-directory directory)))
       (cl-letf (((symbol-function 'projectile-project-root) (lambda () directory)))
@@ -65,6 +67,7 @@
       (should-not (plist-get (codex-sidebar--context) :temporary)))))
 
 (ert-deftest codex-sidebar-registers-git-root-from-a-subdirectory ()
+  (skip-unless (featurep 'projectile))
   (codex-sidebar-test--isolated
     (make-directory (expand-file-name ".git" directory))
     (let ((subdirectory (expand-file-name "src" directory))
@@ -78,6 +81,7 @@
       (should (equal projectile-known-projects (list root))))))
 
 (ert-deftest codex-sidebar-registers-worktrees-and-respects-ignored-projects ()
+  (skip-unless (featurep 'projectile))
   (codex-sidebar-test--isolated
     (with-temp-file (expand-file-name ".git" directory)
       (insert "gitdir: /unused/main/.git/worktrees/test\n"))
@@ -101,6 +105,7 @@
     (should-not projectile-known-projects)))
 
 (ert-deftest codex-sidebar-opening-chats-registers-project-without-visiting-files ()
+  (skip-unless (featurep 'projectile))
   (skip-unless (and (locate-library "vterm") (locate-library "vterm-module")))
   (require 'vterm)
   (codex-sidebar-test--isolated
@@ -147,6 +152,7 @@
       (should (= (file-modes codex-sidebar-state-file) #o600)))))
 
 (ert-deftest codex-sidebar-identically-named-projects-remain-distinct ()
+  (skip-unless (featurep 'projectile))
   (codex-sidebar-test--isolated
     (let ((a (expand-file-name "a/repo" directory)) (b (expand-file-name "b/repo" directory)))
       (make-directory a t) (make-directory b t)
@@ -322,18 +328,21 @@
 
 (ert-deftest codex-sidebar-pagination-keeps-both-pages-in-order ()
   (codex-sidebar-test--isolated
-    (let ((codex-sidebar--generation 9) (codex-sidebar-history-limit 500) (calls 0))
+    (let ((codex-sidebar--generation 9) (codex-sidebar-history-limit 500) (calls 0)
+          (first (codex-sidebar-test--thread "a" directory "Shared"))
+          (second (codex-sidebar-test--thread "b" directory "Shared")))
       (cl-letf (((symbol-function 'codex-sidebar--request)
                  (lambda (_method params success &optional _failure)
                    (cl-incf calls)
                    (funcall success
                             (if (= calls 1)
-                                (codex-sidebar-test--object "data" '(first) "nextCursor" "page2")
+                                (codex-sidebar-test--object "data" (list first) "nextCursor" "page2")
                               (progn (should (equal (alist-get 'cursor params) "page2"))
-                                     (codex-sidebar-test--object "data" '(second))))))))
+                                     (codex-sidebar-test--object "data" (list second))))))))
         (codex-sidebar--fetch-page 9 nil nil)
         (should (= calls 2))
-        (should (equal codex-sidebar--threads '(first second)))))))
+        (should (equal codex-sidebar--threads (list first second)))
+        (should-not (equal (codex-sidebar--title first) (codex-sidebar--title second)))))))
 
 (ert-deftest codex-sidebar-stale-refresh-cannot-replace-newer-history ()
   (codex-sidebar-test--isolated
@@ -651,6 +660,66 @@
          (set-process-sentinel codex-sidebar--process #'ignore)
          (delete-process codex-sidebar--process))
        (when (process-live-p server) (delete-process server))))))
+
+(ert-deftest codex-sidebar-fork-titles-distinguish-siblings-even-with-incomplete-metadata ()
+  (codex-sidebar-test--isolated
+    (let* ((title "Review the long migration plan before launch")
+           (parent (codex-sidebar-test--thread "a" directory title))
+           (first (codex-sidebar-test--thread "b" directory title))
+           (second (codex-sidebar-test--thread "c" directory title))
+           (other (codex-sidebar-test--thread "d" directory "Independent plan")))
+      (puthash "forkedFromId" "a" first)
+      (puthash "forkedFromId" "a" other)
+      ;; thread/list can omit forkedFromId, and recency changes after each turn.
+      (codex-sidebar--set-history nil (list second first parent other))
+      (should (equal title (codex-sidebar--title parent)))
+      (should (equal "Independent plan" (codex-sidebar--title other)))
+      (let ((labels (mapcar #'codex-sidebar--title (list first second))))
+        (should (= 3 (length (delete-dups
+                              (mapcar (lambda (s) (substring s 0 12)) (cons title labels))))))
+        (codex-sidebar--set-history nil (list parent first second other))
+        (should (equal labels (mapcar #'codex-sidebar--title (list first second))))
+        (should (equal title (gethash "name" first))))
+      (puthash "name" "Alternative" second)
+      (codex-sidebar--set-history nil (list first second parent other))
+      (should (equal (codex-sidebar--title second) "Alternative")))))
+
+(ert-deftest codex-sidebar-fork-does-not-promote-private-preview-to-saved-title ()
+  (codex-sidebar-test--isolated
+    (let ((parent (codex-sidebar-test--thread "parent" directory)))
+      (puthash "preview" "Confidential project details" parent)
+      (should (equal "Fork 1" (codex-sidebar--fork-title parent))))))
+
+(ert-deftest codex-sidebar-fork-saves-only-the-new-thread-title-on-the-same-host ()
+  (codex-sidebar-test--isolated
+    (let* ((profile '("Lab" :host "lab"))
+           (parent (codex-sidebar-test--thread "original" "/work" "Design"))
+           (sibling (codex-sidebar-test--thread "earlier" "/work" "Fork 1 — Design"))
+           (child (codex-sidebar-test--thread "child" "/work" "Design"))
+           opened saved)
+      (dolist (th (list parent sibling)) (puthash :remote profile th))
+      (codex-sidebar--set-history profile (list parent sibling))
+      (cl-letf (((symbol-function 'codex-sidebar--request-for)
+                 (lambda (host method params success &optional _failure)
+                   (should (equal host profile))
+                   (pcase method
+                     ("thread/fork"
+                      (should (equal (alist-get 'threadId params) "original"))
+                      (should (alist-get 'deferGoalContinuation params))
+                      (funcall success (codex-sidebar-test--object "thread" child)))
+                     ("thread/name/set"
+                      (setq saved params)
+                      (funcall success nil))
+                     ("thread/unsubscribe" (funcall success nil))
+                     (_ (ert-fail method))))))
+        (codex-sidebar--fork-thread parent (codex-sidebar--fork-title parent)
+                                    (lambda (thread) (setq opened thread)))
+        (should (equal "child" (alist-get 'threadId saved)))
+        (should (equal "Fork 2 — Design" (alist-get 'name saved)))
+        (should (equal "Fork 2 — Design" (codex-sidebar--title opened)))
+        (should (equal (codex-sidebar--thread-key opened) (cons profile "child")))
+        (should (equal "Design" (gethash "name" parent)))
+        (should (member child (codex-sidebar--history profile)))))))
 
 (ert-deftest codex-sidebar-empty-drafts-survive-history-refresh ()
   (codex-sidebar-test--isolated
@@ -2085,6 +2154,81 @@
         (codex-sidebar--render)
         (should-not (string-match-p "Needs your input" (buffer-string)))
         (should (= (length alerts) 2))))))
+
+(ert-deftest codex-sidebar-plain-keys-move-by-entry-and-fold-without-evil ()
+  (codex-sidebar-test--isolated
+    (let ((codex-sidebar--threads (list (codex-sidebar-test--thread "1" directory "Review"))))
+      (save-window-excursion
+        (switch-to-buffer (get-buffer-create "*Codex*"))
+        (codex-sidebar-mode)
+        (codex-sidebar--render)
+        (codex-sidebar--goto-row 'sort :id nil)
+        (execute-kbd-macro (kbd "C-n"))
+        (should (eq (plist-get (codex-sidebar--entry) :id) 'recents))
+        (execute-kbd-macro (kbd "<right>"))
+        (should (equal (plist-get (codex-sidebar--entry) :id) "1"))
+        (execute-kbd-macro (kbd "<left> <left>"))
+        (should-not (codex-sidebar-test--rows 'thread 'recents))
+        (execute-kbd-macro (kbd "C-p"))
+        (should (eq (plist-get (codex-sidebar--entry) :kind) 'sort))
+        (should (eq (key-binding "F") #'codex-sidebar-fork))
+        (should (keymapp (lookup-key (current-local-map) [menu-bar codex-sidebar])))
+        (should (eq (key-binding (kbd "C-c C-s")) #'codex-sidebar-return-to-panel))
+        (should (eq (key-binding (kbd "C-v")) #'codex-sidebar-list-page-down))
+        (should (eq (key-binding (kbd "M-v")) #'codex-sidebar-list-page-up))))))
+
+(ert-deftest codex-sidebar-plain-reader-in-ghostel ()
+  (skip-unless (and (locate-library "ghostel") (locate-library "ghostel-module")))
+  (codex-sidebar-test--plain-reader 'ghostel))
+
+(ert-deftest codex-sidebar-plain-reader-in-vterm ()
+  (skip-unless (and (locate-library "vterm") (locate-library "vterm-module")))
+  (codex-sidebar-test--plain-reader 'vterm))
+
+(defun codex-sidebar-test--plain-reader (backend)
+  "Exercise the plain Emacs reader and unsent draft on BACKEND."
+  (codex-sidebar-test--isolated
+    (let* ((codex-sidebar-executable (expand-file-name "plain-cli" directory))
+           (codex-sidebar-terminal-backend backend)
+           (codex-sidebar-project-open-hook nil)
+           (interprogram-cut-function nil) (interprogram-paste-function nil)
+           (kill-ring nil) (kill-ring-yank-pointer nil)
+           (data (expand-file-name "input" directory)) buffer)
+      (with-temp-file codex-sidebar-executable
+        (insert "#!/bin/sh\nstty raw -echo\n"
+                "printf '\\033[?1049h› Request\\r\\n• Saved answer\\r\\n  More text\\r\\n› unsent draft'\n"
+                "exec cat > input\n"))
+      (set-file-modes codex-sidebar-executable #o700)
+      (save-window-excursion
+        (unwind-protect
+            (progn
+              (codex-sidebar--open-thread (codex-sidebar-test--thread "plain" directory))
+              (setq buffer (current-buffer))
+              (codex-sidebar-test--await-screen "unsent draft")
+              (should-not (bound-and-true-p evil-local-mode))
+              (should (eq (key-binding (kbd "C-c C-b")) #'codex-sidebar-fork))
+              (should (keymapp (lookup-key codex-sidebar-terminal-mode-map [menu-bar codex-sidebar])))
+              (should (eq (key-binding (kbd "C-c C-s")) #'codex-sidebar-open))
+              (execute-kbd-macro (kbd "C-c r"))
+              (should (derived-mode-p 'org-mode))
+              (should (and buffer-read-only (not (bound-and-true-p evil-local-mode))))
+              (should (eq (key-binding (kbd "C-c ?")) #'codex-sidebar-help))
+              (should (equal (buffer-string) "Saved answer\nMore text"))
+              (execute-kbd-macro (kbd "C-SPC M-f M-w"))
+              (should (equal (current-kill 0) "Saved"))
+              (execute-kbd-macro "w")
+              (should (equal (current-kill 0) "Saved answer\nMore text"))
+              (execute-kbd-macro "q")
+              (should (eq buffer (current-buffer)))
+              (should-not (codex-sidebar--copying-p))
+              (execute-kbd-macro (kbd "C-c C-p C-c r i"))
+              (should (eq buffer (current-buffer)))
+              (execute-kbd-macro "jk")
+              (codex-sidebar-test--await-input data "jk"))
+          (when (buffer-live-p buffer)
+            (when-let* ((process (get-buffer-process buffer)))
+              (set-process-query-on-exit-flag process nil))
+            (kill-buffer buffer)))))))
 
 (ert-deftest codex-sidebar-queued-question-uses-shift-left-only-at-the-answer-hint ()
   (codex-sidebar-test--with-replies
